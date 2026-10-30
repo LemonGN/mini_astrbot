@@ -1,0 +1,14 @@
+# Include the teaching plugin despite the parent repository's data rule.
+!data/
+!data/__init__.py
+!data/plugins/
+!data/plugins/**
+__pycache__/
+*.pyc
+
+# Local environments, credentials, and tooling caches.
+.venv/
+.env
+.env.*
+.ruff_cache/
+.pytest_cache/
