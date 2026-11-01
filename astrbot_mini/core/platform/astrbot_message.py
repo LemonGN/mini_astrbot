@@ -1,5 +1,7 @@
-"""将平台输入统一成简单的消息数据，供其余层按相同字段读取。"""
+"""这个类表示平台受到了什么"""
 
+# 【第一阶段已有】只保存“收到什么”的数据；不要把 result、stopped 等处理状态加到这里。
+# TerminalAdapter 创建消息后，再把它作为引用包装进 AstrMessageEvent。
 from dataclasses import dataclass
 
 

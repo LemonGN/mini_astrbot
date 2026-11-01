@@ -1,118 +1,154 @@
-"""发现插件模块、创建 Star 实例，并建立命令名到处理方法的映射。
+"""插件管理器：发现模块、实例化插件、收集处理器，并管理初始化和销毁。
 
-启动时的主线是：扫描模块 → 导入并执行装饰器 → 创建插件 → 等待初始化
-→ 收集命令方法。消息到来后的匹配和调用由流水线负责，不在这里执行。
+【第二阶段新增】star_handlers 元数据列表；原有 handlers 字典保留为命令索引。
+【第二阶段调整】通过 path_utils 定位插件目录；加载失败时立即清理已创建的插件。
+阅读时区分三种对象：模块里的类、类创建的插件实例、从实例上取出的绑定方法。
 """
 
+import inspect
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from importlib import import_module
-from pathlib import Path
 
 from ..message.message_event_result import MessageEventResult
 from ..platform.astr_message_event import AstrMessageEvent
+from ..provider.entities import ProviderRequest
+from ..utils.path_utils import get_astrbot_data_path
 from .base import Star
 from .context import Context
+from .star_handler import EventType, StarHandlerMetadata
+
+logger = logging.getLogger(__name__)
 
 
 class PluginManager:
-    """统一管理内置命令插件和 data/plugins 下的独立教学插件。
+    """拥有插件实例与处理器索引，不负责匹配或执行单条消息。
 
     Attributes:
-        context: 传给所有插件的共享服务入口。
-        handlers: 命令名到绑定方法的映射，供唤醒检查阶段查询。
-        plugins: 已创建的插件实例，保留加载顺序以便退出时逆序销毁。
+        context: 所有插件共享的服务入口。
+        star_handlers: 【第二阶段新增】绑定方法与过滤器元数据，供唤醒阶段匹配。
+        handlers: 保留的命令名到绑定方法的索引。
+        plugins: 按加载顺序保存的插件实例，退出时逆序清理。
     """
 
     def __init__(self, context: Context) -> None:
-        """保存共享上下文，准备命令索引和插件实例容器。
+        """保存服务引用，并准备实例与索引容器。
 
         Args:
-            context: 每个插件实例都能使用的会话服务和命令列表。
+            context: 插件共用的会话服务和命令列表。
         """
         self.context = context
-        # 处理方法有两种形式：await 后返回 None，或逐次 yield 回复结果。
-        # 这里只记录它们的共同调用入口，具体如何等待由 ProcessStage 判断。
+        # 【第二阶段新增】供执行链路读取的“绑定方法 + 过滤条件”；与下面的命令字典用途不同。
+        self.star_handlers: list[StarHandlerMetadata] = []
+        # 原有命令索引保留，方便查询与生成帮助；本阶段的消息匹配改用 star_handlers。
         self.handlers: dict[
-            str,    # 这个是使用 @command() 装饰器设置的命令字符串
-            Callable[           # 这里是绑定的方法（？待学习）
+            str,
+            Callable[
                 [AstrMessageEvent],
-                Awaitable[None] | AsyncGenerator[MessageEventResult, None],
+                Awaitable[None]
+                | AsyncGenerator[MessageEventResult | ProviderRequest, None],
             ],
         ] = {}
         self.plugins: list[Star] = []
 
-    async def reload(self) -> None:   # 其实就是构建 handlers 列表（命令<->函数 的映射）
-        """重新建立插件实例和命令索引，等待插件初始化后才开放命令。
+    async def reload(self) -> None:
+        """重建插件实例和索引，等待初始化完成后才开放命令。
 
-        方法名沿用 reload，但 import_module 会使用 Python 的模块缓存，
-        本示例不实现源码热重载；修改插件代码后仍需重新启动程序。
+        Python 缓存导入过的模块，此方法不是源码热重载；修改插件后需要重启程序。
+        【第二阶段调整】初始化、命令收集失败或被取消时，立即释放部分加载的实例。
 
         Raises:
-            RuntimeError: 某个插件模块没有自己定义的 Star 子类，或命令名重复。
+            RuntimeError: 模块没有自己定义的 Star 子类，或不同处理器声明了重复命令。
         """
-        # 首次加载时容器为空；再次调用时先释放旧实例，防止注册信息残留。
+        # reload 重建的是插件实例和索引，不是源码热重载；import_module 仍使用模块缓存。
         await self.terminate()
-        # 内置插件固定加载；独立插件则必须符合 data/plugins/<名称>/main.py 布局。
         modules = ["astrbot_mini.builtin_stars.builtin_commands.main"]
-        # 从当前源文件定位 mini_astrbot/data/plugins，不依赖启动时的工作目录。
-        plugin_root = Path(__file__).resolve().parents[3] / "data" / "plugins"
+        # 【第二阶段调整】路径工具定位 Mini 的 data，避免依赖启动时的当前工作目录。
+        plugin_root = get_astrbot_data_path() / "plugins"
         if plugin_root.is_dir():
-            # 排序使独立插件的发现顺序固定，便于学习和复现加载过程。
             for directory in sorted(plugin_root.iterdir()):
                 if (
                     directory.is_dir()
-                    # 目录名要能组成合法的 Python 模块名，才加入后续导入列表。
+                    # 目录名必须能作为 Python 模块名，例如 data.plugins.helloworld.main。
                     and directory.name.isidentifier()
                     and (directory / "main.py").is_file()
                 ):
                     modules.append(f"data.plugins.{directory.name}.main")
-        for module_name in modules:
-            # 首次导入会执行类定义及装饰器，但不会调用命令方法。
-            module = import_module(module_name) # 获得了模块对象， 使用模块对象，可以访问模块内部的属性（函数、类、变量、子模块）
-            # 只选模块自己定义的 Star 子类：排除基类，以及从别处导入的插件类。
-            classes = [ # 插件类列表
-                value
-                for value in vars(module).values()  # vars(ModuleType) 相当于 module.__dict__ 返回命名空间字典
-                if isinstance(value, type)  # 是类（类的类型是 type）
-                and issubclass(value, Star) # 是 Start 子类
-                and value is not Star
-                and value.__module__ == module_name 
-            ]
-            if not classes:
-                raise RuntimeError(f"No Star subclass found in {module_name}.")
-            for plugin_type in classes:
-                plugin = plugin_type(self.context)
-                # 先记录实例，再初始化；即使 initialize 失败，清理流程也能找到它。
-                self.plugins.append(plugin)
-                await plugin.initialize()
-                # @register 的元数据只用于展示；没有装饰器时回退到类名。
-                metadata = getattr(plugin_type, "plugin_metadata", {})
-                print(f"[plugin] Loaded {metadata.get('name', plugin_type.__name__)}")
-                for name in vars(plugin_type):  # 注意这里是对类扫描，而不是对对象， 因为类里边的方法是类这个对象上的， 而不是类的一个实例那个对象上的。 
-                    # 从实例取方法得到“绑定方法”，后续只传 event，self 会自动绑定。 
-                    handler = getattr(plugin, name) # 拿到了plugin上的绑定方法， 调用时不用传自己了
-                    command_name = getattr(handler, "command_name", None)
-                    if isinstance(command_name, str):
-                        # 不静默覆盖同名命令，避免两个插件的处理入口发生歧义。
-                        if command_name in self.handlers:   # 不允许出现两个相同的命令名
-                            raise RuntimeError(f"Duplicate command: /{command_name}")
-                        self.handlers[command_name] = handler 
-        # 原地替换列表内容，让已经持有该列表引用的插件也能看到完整命令集。
-        self.context.commands[:] = sorted(self.handlers)
-        print(f"[plugin] Registered commands: {', '.join(self.handlers)}")
+        try:
+            for module_name in modules:
+                # 首次导入会执行类定义和装饰器，但不会执行命令方法；模块对象提供后续类发现的命名空间。
+                module = import_module(module_name)
+                # vars(module) 是模块命名空间；筛选“本模块自己定义的 Star 子类”，排除导入的基类和外部类。
+                classes = [
+                    value
+                    for value in vars(module).values()
+                    if isinstance(value, type)
+                    and issubclass(value, Star)
+                    and value is not Star
+                    and value.__module__ == module_name
+                ]
+                if not classes:
+                    raise RuntimeError(f"No Star subclass found in {module_name}.")
+                for plugin_type in classes:
+                    plugin = plugin_type(self.context)
+                    # 先登记再 await 初始化，保证即使 initialize 中途失败，也能找到并销毁这个实例。
+                    self.plugins.append(plugin)
+                    await plugin.initialize()
+                    metadata = getattr(plugin_type, "plugin_metadata", {})
+                    logger.info(
+                        "[plugin] Loaded %s", metadata.get("name", plugin_type.__name__)
+                    )
+                    # 扫描类上定义的方法名，再从实例取属性，才能得到 self 已绑定到该实例的方法。
+                    for name in vars(plugin_type):
+                        handler = getattr(plugin, name)
+                        # 【第二阶段新增】只收集真正带过滤器列表的方法；initialize/terminate 等生命周期钩子不参与消息匹配。
+                        filters = getattr(handler, "event_filters", None)
+                        event_type = getattr(
+                            handler, "event_type", EventType.AdapterMessageEvent
+                        )
+                        if event_type is EventType.OnLLMResponseEvent:
+                            if not inspect.iscoroutinefunction(handler):
+                                raise TypeError(
+                                    "LLM response hooks must be coroutines."
+                                )
+                            filters = []
+                        elif not isinstance(filters, list) or not filters:
+                            continue
+                        # 【第二阶段新增】同一绑定方法连同条件与名字一起保存，供匹配与调用两层分别使用。
+                        self.star_handlers.append(
+                            StarHandlerMetadata(
+                                handler, list(filters), name, event_type
+                            )
+                        )
+                        command_name = getattr(handler, "command_name", None)
+                        if isinstance(command_name, str):
+                            if command_name in self.handlers:
+                                raise RuntimeError(
+                                    f"Duplicate command: /{command_name}"
+                                )
+                            self.handlers[command_name] = handler
+            # 原地替换列表内容而不是换掉列表对象，已经保存 commands 引用的插件也能看到新列表。
+            self.context.commands[:] = sorted(self.handlers)
+            logger.info("[plugin] Registered commands: %s", ", ".join(self.handlers))
+        # 【第二阶段调整】初始化失败或被取消都立即清理部分资源，然后重新抛出；不是忽略错误继续启动。
+        except BaseException:
+            await self.terminate()
+            raise
 
     async def terminate(self) -> None:
-        """按加载的相反顺序等待插件销毁，然后清空实例和命令索引。
+        """逆序释放插件，并清空所有索引及共享命令列表。
 
-        单个插件清理失败时记录错误并继续，让其他插件仍有机会释放资源。
-        容器清空后再次调用也不会重复销毁同一批实例。
+        单个插件的普通清理异常只记录日志，其他插件仍继续清理；重复调用不会重复销毁已移除的实例。
         """
+        # 按加载相反顺序销毁；某个插件抛出普通异常时记录并继续，给其他插件清理机会。
         for plugin in reversed(self.plugins):
             try:
                 await plugin.terminate()
             except Exception as exc:
-                print(f"[plugin] Termination failed for {type(plugin).__name__}: {exc}")
-        # 清理共享 Context 中的列表，避免 /help 继续显示已卸载的命令。
+                logger.error(
+                    "[plugin] Termination failed for %s: %s", type(plugin).__name__, exc
+                )
         self.plugins.clear()
+        self.star_handlers.clear()
         self.handlers.clear()
         self.context.commands.clear()

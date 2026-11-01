@@ -1,21 +1,27 @@
-"""流水线第三站：统一修改待发送回复的展示样式。
+"""统一装饰回复：让插件和模型的结果使用相同的展示前缀。
 
-无论回复来自插件还是 Agent，都经过此阶段；前面的历史保存不受这里的文本修改影响。
+添加机器人名称的行为原来就有；【第二阶段调整】通过 @register_stage 参与注册与异步初始化。
+这里操作 event.result，不修改 ConversationManager 中已经保存的模型历史。(前边阶段的操作都是改会话历史的，这里不改)
 """
 
+import logging
+
 from ...platform.astr_message_event import AstrMessageEvent
-from ..stage import Stage
+from ..stage import Stage, register_stage
 
+logger = logging.getLogger(__name__)
 
-class ResultDecorateStage(Stage):
-    """为待发送文本添加配置中的机器人名称。"""
+@register_stage
+class ResultDecorateStage(Stage[None]):
+    """为插件和模型回复统一添加展示前缀。"""
 
     async def process(self, event: AstrMessageEvent) -> None:
-        """修改事件中的结果文本，把实际发送工作留给 RespondStage。
+        """修改当前待发送回复，不修改模型会话历史。
 
         Args:
-            event: 已完成处理且可能包含待发送结果的事件。
+            event: 可能包含待发送结果的事件。
         """
-        # 某些命令可能不产出回复，此时直接跳过；这里操作的是结果，而不是历史消息。
+        logger.debug("[resultDecorateStage_check] Received event:\n%s", event) 
+        # 插件允许不准备回复，因此结果可能为空。多次 yield 的结果会被子阶段逐次清理，各装饰一次。
         if event.result is not None:
             event.result.text = f"[{self.ctx.config.bot_name}] {event.result.text}"

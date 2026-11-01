@@ -1,5 +1,6 @@
 """小项目的集中配置：默认值与环境变量在这里汇合，不依赖大项目配置系统。"""
 
+# Keep the teaching application's configuration independent of the parent project.
 import os
 from dataclasses import dataclass, field
 
@@ -16,6 +17,8 @@ class AstrBotConfig:
         deepseek_model: 从环境变量读取的模型名称，未设置时使用示例默认值。
         deepseek_base_url: 交给兼容 OpenAI 协议客户端的 API 基础地址。
         system_prompt: DeepSeek 每次请求前放置的系统指令，不属于用户会话历史。
+        platform_name: Input adapter selected by the CLI: terminal or web.
+        web_port: Loopback HTTP port used by the web adapter.
     """
 
     bot_name: str = "MiniAstrBot"
@@ -35,3 +38,5 @@ class AstrBotConfig:
         "Use the calculate tool for arithmetic involving two numbers. "
         "If a tool reports an error, explain it instead of inventing a result."
     )
+    platform_name: str = "terminal"
+    web_port: int = 6190

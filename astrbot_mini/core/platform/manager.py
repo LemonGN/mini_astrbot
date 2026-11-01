@@ -1,35 +1,57 @@
-"""管理平台入口与结束信号；Mini 只保留一个终端适配器。"""
+"""Select an input adapter and signal the bus when that adapter stops."""
 
 import asyncio
 
+from ..config import AstrBotConfig
 from .astr_message_event import AstrMessageEvent
 from .sources.terminal.terminal_adapter import TerminalAdapter
 
 
 class PlatformManager:
-    """创建并运行终端适配器，在输入结束时通知事件总线停止。"""
+    """Run terminal or browser input against the application's shared queue."""
 
-    def __init__(self, event_queue: asyncio.Queue[AstrMessageEvent | None]) -> None:
-        """保存供适配器提交事件的共享队列。
+    def __init__(
+        self,
+        event_queue: asyncio.Queue[AstrMessageEvent | None],
+        config: AstrBotConfig,
+    ) -> None:
+        """Keep references to the shared queue and adapter configuration.
 
         Args:
-            event_queue: 核心生命周期创建的队列，同时传给事件总线与平台。
+            event_queue: Queue consumed by the application's EventBus.
+            config: Selected platform and local HTTP port.
         """
         self.event_queue = event_queue
+        self.config = config
 
     async def initialize(self) -> None:
-        """创建适配器实例；此时尚未开始读取用户输入。"""
-        self.adapter = TerminalAdapter(self.event_queue)
+        """Create the selected adapter without starting its input loop.
+
+        Raises:
+            RuntimeError: The platform is unknown or web dependencies are missing.
+        """
+        if self.config.platform_name == "terminal":
+            self.adapter = TerminalAdapter(self.event_queue)
+        elif self.config.platform_name == "web":
+            try:
+                # Terminal mock mode remains usable without third-party packages.
+                from .sources.web.web_adapter import WebAdapter
+            except ImportError:
+                raise RuntimeError(
+                    "Install web dependencies with: python -m pip install "
+                    "-r mini_astrbot/requirements.txt"
+                ) from None
+            self.adapter = WebAdapter(self.event_queue, port=self.config.web_port)
+        else:
+            raise RuntimeError("Unknown platform; choose terminal or web.")
 
     async def run(self, demo: bool = False) -> None:
-        """运行输入循环，并保证退出时提交事件总线的结束标记。
+        """Run the adapter and always signal the end of its input.
 
         Args:
-            demo: 是否使用演示输入代替键盘输入。
+            demo: Replay terminal samples instead of reading keyboard input.
         """
         try:
             await self.adapter.run(demo=demo)
         finally:
-            # /quit、输入结束或异常都会经过这里。None 与普通空文本事件不同。
-            # 正常退出时总线消费 None 后结束；异常退出时，生命周期会取消并回收总线任务。
             self.event_queue.put_nowait(None)

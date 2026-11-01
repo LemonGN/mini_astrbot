@@ -33,13 +33,13 @@ def completion(message: dict, finish_reason: str = "stop") -> dict:
         "object": "chat.completion",
         "created": 0,
         "model": "deepseek-flash",
-        "choices": [
-            {"index": 0, "message": message, "finish_reason": finish_reason}
-        ],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
     }
 
 
-@unittest.skipIf(httpx is None, "Install mini_astrbot/requirements.txt to test the SDK.")
+@unittest.skipIf(
+    httpx is None, "Install mini_astrbot/requirements.txt to test the SDK."
+)
 class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
     """Exercise actual SDK encoding while preventing all external HTTP calls."""
 
@@ -136,7 +136,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
         )
         messages = [{"role": "user", "content": "Please calculate 12 + 30."}]
         runner = ToolLoopAgentRunner(self.provider)
-        self.assertEqual(await runner.run(messages), "42")
+        self.assertEqual((await runner.run(messages)).completion_text, "42")
         first_request, tool_request = self.requests
         self.assertEqual(first_request["model"], "deepseek-flash")
         self.assertFalse(first_request["stream"])
@@ -213,7 +213,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
         result = await ToolLoopAgentRunner(self.provider).run(
             [{"role": "user", "content": "Calculate two expressions."}]
         )
-        self.assertEqual(result, "3 and 12")
+        self.assertEqual(result.completion_text, "3 and 12")
         tool_results = self.requests[-1]["messages"][-2:]
         self.assertEqual(
             [item["tool_call_id"] for item in tool_results], ["call-one", "call-two"]

@@ -1,125 +1,180 @@
-"""把消息数据与可变处理状态放在同一个事件中，贯穿整条流水线。
+"""贯穿流水线的单条事件：引用输入消息，并保存处理状态、结果和完成通知。
 
-平台、唤醒检查、插件、结果装饰和发送阶段都操作同一个事件实例。
-理解这些状态何时变化，可以串起 /sid、普通聊天和空消息三条执行路径。
+【第二阶段新增】extras、set_extra()、get_extra() 用于跨阶段传递处理器列表与模型请求，
+替代原来的单个 activated_handler 字段；clear_result()、is_stopped() 提供统一访问接口。
+原有的 message_obj、result、stopped、completed 仍各司其职，不要把停止传播等同于完成处理。
 """
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
+from pprint import pformat
+from typing import Any
 
 from ..message.message_event_result import MessageEventResult
+from ..provider.entities import ProviderRequest
 from .astrbot_message import AstrBotMessage
 
 
 @dataclass
 class AstrMessageEvent:
-    """封装输入消息、选中的处理函数、待发送结果与完成通知。
+    """封装输入引用与单条消息的可变处理状态。
 
     Attributes:
-        message_obj: 规范化消息本体，保存文本、发送者和会话标识。
-        platform_id: 平台标识，参与构造跨平台的会话来源键。
-        result: 当前待发送的回复；尚无结果或已发送清理后为 None。
-        stopped: 是否停止后续处理；这与“处理已经完成”的 completed 不同。
-        error: 消息处理异常的文本，供等待完成的终端适配器检查。
-        activated_handler: 唤醒检查阶段匹配到的插件绑定方法；未匹配时为 None。
-        completed: 总线处理结束后置位，唤醒等待本条消息的终端输入流程。
+        message_obj: 平台标准化后的消息数据，保存文本、发送者和会话信息。
+        platform_id: 适配器标识，参与构建跨平台会话键。
+        result: 当前待装饰、发送的回复，清理后为 None。
+        stopped: 是否停止后续传播，不表示整个事件任务已经结束。
+        error: 消息失败原因，等待完成的终端会检查此字段。
+        completed: 每条消息独立的异步完成通知，由总线任务回调置位。
+        extras: 【第二阶段新增】阶段之间交接处理器列表、模型请求的数据字典。
     """
 
+    # 持有输入消息对象的引用，不是继承 AstrBotMessage；后续阶段共享的正是这个对象。
     message_obj: AstrBotMessage
     platform_id: str = "terminal"
     result: MessageEventResult | None = None
     stopped: bool = False
     error: str | None = None
-    # 插件支持两种写法：async def 中 set_result 后返回，或 async def 中 yield
-    # 逐条产生回复。类型注解同时描述可等待协程和异步生成器这两种返回值。
-    activated_handler: (
-        Callable[
-            [AstrMessageEvent],
-            Awaitable[None] | AsyncGenerator[MessageEventResult, None],
-        ]
-        | None
-    ) = None
-    # 每条消息必须拥有独立的通知对象，不能让所有事件共享一个 Event 实例。
+    # default_factory 在每次实例化时调用，确保各事件不共享同一个 Event 或字典。
     completed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-    # asyncio.Event 是异步通知对象， 是个T/F 指示灯
-    # 当前类具有 @dataclass修饰， 在数据类中使用 field 可以对成员属性进行一些设置
-    # default_factory 表示生成实例时要使用的值， 如果是函数则在每一次实例化时候调用
-    # repr 表示这个字段在调用 __repr__ 时候是否打印
-    # 以后使用 event.completed.set() 将这个标志设置为True
-    # await event.completed.wait() 意思是：“如果标记还没有设置，我就在这里暂停等待，把执行机会让给其他任务。”
+    # 【第二阶段新增】每条事件创建独立字典，activated_handlers 与 provider_request 不会串到其他消息。
+    extras: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __repr__(self) -> str:
+        """Describe the input message and current processing state.
+
+        Returns:
+            An indented multiline representation of the message and state.
+        """
+        values = {
+            "message_obj": self.message_obj,
+            "platform_id": self.platform_id,
+            "result": self.result,
+            "stopped": self.stopped,
+            "error": self.error,
+            "completed": self.completed.is_set(),
+            "extras": self.extras,
+        }
+        lines = [f"{type(self).__name__}("]
+        for name, value in values.items():
+            formatted = pformat(value, width=80, sort_dicts=False)
+            formatted = formatted.replace("\n", "\n    ")
+            lines.append(f"    {name}={formatted},")
+        lines.append(")")
+        return "\n".join(lines)
 
     @property
     def message_str(self) -> str:
-        """提供插件常用的文本访问入口，实际数据仍保存在 message_obj 中。
+        """读取底层输入文本，唤醒阶段会先去除首尾空白。
 
         Returns:
-            当前输入文本；进入处理阶段时，唤醒检查已经移除首尾空白。
+            message_obj 当前保存的文本，不是单独维护的另一份副本。
         """
+        # @property 让插件像读取成员一样读取文本；它不另存一份字符串，实际数据仍在 message_obj。
         return self.message_obj.message_str
 
-    def get_sender_name(self) -> str:
-        """读取发送者名称；Mini 直接用发送者标识充当显示名称。
+    @property
+    def unified_msg_origin(self) -> str:
+        """组合平台、消息类型与会话标识，供历史隔离和任务互斥共同使用。
 
         Returns:
-            发送者标识；终端没有独立的用户资料，因此没有额外昵称查询。
+            例如 terminal:FriendMessage:local 的统一来源键。
+        """
+        # UMO 同时作为会话历史键和总线锁的键，必须把平台与会话一并考虑；Mini 固定模拟私聊类型。
+        return f"{self.platform_id}:FriendMessage:{self.message_obj.session_id}"
+
+    def get_sender_name(self) -> str:
+        """获取终端示例的显示名称。
+
+        Returns:
+            发送者 ID；终端没有单独的用户资料和昵称查询。
         """
         return self.message_obj.sender_id
 
     def get_messages(self) -> list[str]:
-        """按简化的消息链接口返回输入文本。
+        """以简化消息链形式读取输入。
 
         Returns:
-            只包含一个文本元素的列表；Mini 没有图片、语音等多媒体组件。
+            只包含当前文本的列表，Mini 未实现图片、语音等组件。
         """
         return [self.message_str]
 
     def plain_result(self, text: str) -> MessageEventResult:
-        """创建结果对象，常用于插件的 yield event.plain_result(...) 写法。
+        """创建纯文本结果，不设置 event.result，也不立即发送。
 
         Args:
-            text: 要放入回复中的纯文本。
+            text: 准备回复的文本。
 
         Returns:
-            新的待发送结果；此方法既不设置 event.result，也不立即发送。
+            新的 MessageEventResult 对象。
         """
         return MessageEventResult(text)
 
-    @property
-    def unified_msg_origin(self) -> str:
-        """拼接统一来源键，供会话管理器隔离不同平台和会话的历史。
-
-        Returns:
-            平台、消息类型和会话标识的组合，如 terminal:FriendMessage:local。
-        """
-        # Mini 固定使用 FriendMessage；这里的 session_id 不一定等于 sender_id。
-        return f"{self.platform_id}:FriendMessage:{self.message_obj.session_id}"
-
-    def set_result(self, result: MessageEventResult) -> None:
-        """保存当前回复，让后续的装饰与发送阶段统一处理。
+    def request_llm(self, prompt: str) -> ProviderRequest:
+        """Create a model request for the plugin to yield to the pipeline.
 
         Args:
-            result: 插件或 Agent 产生的待发送结果。
+            prompt: User text submitted to the Agent.
+
+        Returns:
+            Request data; this method does not execute the model.
         """
+        return ProviderRequest(prompt=prompt)
+
+    def set_result(self, result: MessageEventResult) -> None:
+        """保存当前结果，等待装饰和发送阶段处理。
+
+        Args:
+            result: 插件或 Agent 生成的待发送回复。
+        """
+        # 只保存待发送数据；真正发送要等 RespondStage 调用平台实现的 send。
         self.result = result
 
-    def stop_event(self) -> None:
-        """标记事件停止；调度器检查标记后跳过后续阶段。
+    def clear_result(self) -> None:
+        """【第二阶段新增接口】清理已消费的结果，避免下一次 yield 重复装饰或发送。"""
+        self.result = None
 
-        只修改流程控制状态，不会发送回复，也不会设置 completed。
-        即使空消息在唤醒检查中停止，总线最终仍会通知本条事件处理完成。
+    def set_extra(self, key: str, value: Any) -> None:
+        """【第二阶段新增接口】保存单条事件的跨阶段交接数据。
+
+        Args:
+            key: 约定的名称，例如 activated_handlers 或 provider_request。
+            value: 本事件要交给后续阶段的数据引用。
         """
+        # 保存引用而不是深拷贝。适合在同一个 event 内交接，不应把它当跨事件共享的服务容器。
+        self.extras[key] = value
+
+    def get_extra(self, key: str, default: Any = None) -> Any:
+        """【第二阶段新增接口】读取先前阶段写入的数据。
+
+        Args:
+            key: 约定的数据名称。
+            default: 尚未写入时返回的默认值。
+
+        Returns:
+            已保存的数据或 default。
+        """
+        return self.extras.get(key, default)
+
+    def stop_event(self) -> None:
+        """只设置停止传播标志，不发送回复，也不设置 completed。"""
         self.stopped = True
+
+    def is_stopped(self) -> bool:
+        """【第二阶段新增接口】读取传播状态，语义上区别于完成通知。
+
+        Returns:
+            是否应停止执行当前事件的后续阶段。
+        """
+        return self.stopped
 
     async def send(self, result: MessageEventResult) -> None:
         """定义平台发送接口，由终端等具体事件子类实现。
 
         Args:
-            result: 已经过流水线准备、现在要交给平台发送的结果。
+            result: 已准备并装饰好的待发送结果。
 
         Raises:
-            NotImplementedError: 子类尚未实现实际发送方式时抛出。
+            NotImplementedError: 具体平台未提供发送实现。
         """
         raise NotImplementedError

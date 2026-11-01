@@ -1,55 +1,86 @@
-"""演示“请求模型 → 执行工具 → 把结果交回模型”的有限步数循环。
+"""Agent 的工具循环：请求模型、执行工具、回传结果，直到得到最终文本或耗尽步数。
 
-Provider 负责与模型通信，这里的 Agent 负责解释工具请求并执行本地计算。
-每轮都把 assistant 请求和 tool 结果补进同一份消息列表，模型才能理解工具结果
-属于哪一次请求；调用方在成功返回后将这份完整记录保存到会话中。
+循环和完整协议历史在第一阶段就存在；【第二阶段调整】不再内置计算代码，
+而是持有可注入的 FunctionTool 名称索引，Provider 接收的也变为工具定义列表。
+运行中的 messages 是调用方传入的本轮副本，不存成 self 成员，因此不同会话可以共享 Runner。
 """
 
 import json
-import re
-from decimal import Decimal, DecimalException
+import logging
 from typing import Any
 
+from ...provider.entities import LLMResponse
 from ...provider.provider import Provider
+from ...tools.calculate import CALCULATE_TOOL
+from ..tool import FunctionTool
+
+logger = logging.getLogger(__name__)
 
 
 class ToolLoopAgentRunner:
-    """反复执行模型请求与工具调用，直到得到最终文本或达到步数上限。"""
+    """驱动有限次数的模型请求，并按模型返回的工具名称调用已注册实现。"""
 
-    def __init__(self, provider: Provider) -> None:
-        """注入模型服务，避免执行器依赖某个具体 SDK 或 API 配置。
+    def __init__(
+        self, provider: Provider, tools: list[FunctionTool] | None = None
+    ) -> None:
+        """注入 Provider 与工具集合，避免执行器依赖具体模型或工具业务。
 
         Args:
-            provider: 实现 text_chat 接口的真实模型服务或离线模拟服务。
+            provider: 实现统一 text_chat 接口的模型服务。
+            tools: 【第二阶段新增参数】None 使用默认计算工具，空列表表示禁用工具。
+
+        Raises:
+            ValueError: 不同工具声明了相同的名称。
         """
         self.provider = provider
+        # 【第二阶段新增】工具注册表按名称索引，可注入新工具，Runner 无须知道每个工具的具体业务。
+        self.tools: dict[str, FunctionTool] = {}
+        # None 表示使用默认计算工具；显式传 [] 表示禁用工具。不能用 tools or 默认值混淆这两种情况。
+        # 注意： 下面这一行的写法, 使用了三元表达式， 并且， 这个括号可以去掉。
+        for tool in tools if tools is not None else [CALCULATE_TOOL]:  # 注册工具
+            if tool.name in self.tools:
+                raise ValueError(f"Duplicate tool: {tool.name}")
+            self.tools[tool.name] = tool
 
-    async def run(self, messages: list[dict[str, Any]], max_steps: int = 4) -> str:
-        """在共享的本次请求消息列表上执行有限次数的模型调用。
+    async def run(
+        self, messages: list[dict[str, Any]], max_steps: int = 4
+    ) -> LLMResponse:
+        """在本轮历史副本上追加完整的模型与工具往返，直到得到最终文本。
 
         Args:
-            messages: 调用方准备的历史副本与当前 user 消息。此列表会被原地追加
-                assistant 和 tool 消息，供后续模型请求和调用方保存完整会话。
-            max_steps: 允许的最大模型请求次数；同一响应里的多个工具不额外占用步骤。
+            messages: 已有历史加当前 user 消息，会被原地追加 assistant 与 tool 消息。
+            max_steps: 最多请求模型的次数，包含整理工具结果生成最终回答的那次请求。
 
         Returns:
-            模型的最终回复，或步数耗尽时的提示文本。两者都会写入消息列表。
+            Final model response, or a response explaining the step limit.
+            Both are appended to messages before being returned.
+
+        Raises:
+            ValueError: max_steps 小于一。
+            RuntimeError: Provider 请求失败或无法生成有效响应。
         """
+        if max_steps < 1:
+            raise ValueError("max_steps must be at least one.")
+        # step 统计模型请求次数，不统计工具次数；一轮响应里多个工具执行完才进入下一步。
         for step in range(1, max_steps + 1):
-            print(f"[agent] Step {step}/{max_steps}: requesting model response.")
-            print("[agent] Current messages:")
-            print(json.dumps(messages, ensure_ascii=False, indent=2))
-            response = await self.provider.text_chat(messages, tools=["calculate"])
-            # 开始使用 response 构造 assistant 字典
-            assistant: dict[str, Any] = {"role": "assistant", "content": response.text}
-            # 思考模式的工具对话需要续传 reasoning_content；只保留在协议消息中，
-            # 不将其拼接进最终回复。None 表示省略字段，空字符串仍需按原值保留。
+            logger.info(
+                "[agent] Step %s/%s: requesting model response.", step, max_steps
+            )
+            # Provider 只请求一次模型并归一化响应；是否继续循环和执行工具由 Runner 决定。
+            response = await self.provider.text_chat(
+                messages, tools=list(self.tools.values())
+            )
+            # assistant 表示 大模型的回应
+            assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": response.completion_text,
+            }
+            # 协议续传字段只写入历史，不拼接到用户展示文本；工具往返时不能丢弃它。
             if response.reasoning_content is not None:
                 assistant["reasoning_content"] = response.reasoning_content
             if response.tool_calls:
-                # 按 API 协议保存模型发起的工具请求：arguments 必须重新编码为 JSON 字符串，
-                # id 则用于和接下来每一条 tool 消息的 tool_call_id 建立对应关系。
-                assistant["tool_calls"] = [  # 这是一个列表生成式
+                # 把统一 ToolCall 还原为协议消息；arguments 在发送给兼容 API 的消息里必须是 JSON 字符串。
+                assistant["tool_calls"] = [
                     {
                         "id": call.id,
                         "type": "function",
@@ -60,59 +91,49 @@ class ToolLoopAgentRunner:
                     }
                     for call in response.tool_calls
                 ]
-            # 先写入 assistant，再追加各个 tool 结果，保持“请求在前、结果在后”的顺序。
+            # 必须先追加 assistant 的请求，再追加每个 tool 结果，保持完整且有因果顺序的协议历史。
             messages.append(assistant)
-            if not response.tool_calls:
-                print("[agent] Final reply received; agent loop completed.")
-                return response.text
+            # 没有工具请求才视为最终文本；有 tool_calls 的响应即使包含 text，也要先处理工具。
+            if not response.tool_calls:  # 正常情况下总是在这里 return 的
+                logger.info("[agent] Final reply received; agent loop completed.")
+                return response
 
-            # 一次模型响应可以请求多个工具；全部执行完毕后才进入下一次模型请求。
-            for call in response.tool_calls:
-                expression = call.arguments.get("expression", "")
-                print(f"[tool] Requested {call.name}: {expression!r}")
-                # 只接受“带可选正负号的数字 + 一个运算符 + 数字”，并匹配整条表达式。
-                # 不使用 eval，因此复合表达式、括号或任意 Python 代码都不能被执行。
-                number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
-                match = (
-                    re.fullmatch(
-                        rf"\s*({number})\s*([+*/-])\s*({number})\s*", expression
-                    )
-                    if isinstance(expression, str)
-                    else None
-                )
-                if call.name != "calculate":
-                    # 工具名称和参数都来自模型，声明过工具也仍需在执行入口做检查。
+            # 一轮响应可能要求多个工具；逐个填好对应结果后才发起下一次模型请求。
+            for call in (
+                response.tool_calls
+            ):  # toll_calls是ToolCall 对象的list，每个对象有 name argument id 三个字段
+                logger.info("[tool] Requested %s", call.name)
+                # 【第二阶段调整】按模型返回的名称查注册表，不再根据 calculate 名称在这里写计算分支。
+                tool = self.tools.get(call.name)
+                if tool is None:
                     result = "错误：未知工具。"
-                elif not match:
-                    result = "错误：请输入两个数字的运算，例如 12 + 5 或 -3.5 * 2。"
                 else:
-                    left, operator, right = match.groups()
                     try:
-                        # 从字符串构造 Decimal，避免先转为 float 引入二进制浮点误差；
-                        # 除法等运算仍按 Decimal 当前上下文的精度进行。
-                        a, b = Decimal(left), Decimal(right)
-                        if operator == "+":
-                            value = a + b
-                        elif operator == "-":
-                            value = a - b
-                        elif operator == "*":
-                            value = a * b
-                        else:
-                            value = a / b
-                        result = f"{expression.strip()} = {value}"
-                    except DecimalException:
-                        # 除零等计算错误也作为工具结果交回模型，允许模型解释错误并继续回复。
-                        result = "错误：运算失败，请检查是否除以零或数字过大。"
-                print(f"[tool] Result: {result}")
+                        # 【第二阶段新增通用执行】** 把参数字典展开为关键字参数，工具函数决定如何校验和处理。
+                        result = await tool.handler(**call.arguments)
+                        if not isinstance(result, str):
+                            raise TypeError("Tool handlers must return text.")
+                    # 参数不匹配、工具自身异常转成 tool 反馈，模型可继续解释；取消异常不在这里被吞掉。
+                    except Exception as exc:
+                        # 只回传异常类型，不把可能包含内部细节的异常正文拼进给模型和用户的反馈。
+                        logger.warning(
+                            "[tool] %s failed: %s", call.name, type(exc).__name__
+                        )
+                        result = (
+                            f"错误：工具 {call.name} 执行失败（{type(exc).__name__}）。"
+                        )
+                logger.info("[tool] Result: %s", result)
                 messages.append(
+                    # 每个请求 ID 都要收到匹配的 tool_call_id，即使工具未知或执行失败也要返回对应结果。
+                    # 每一次调用工具都会追加一个{"role": "tool", ......}的记录
                     {"role": "tool", "tool_call_id": call.id, "content": result}
                 )
-        # 步数统计的是模型请求次数：最后一步即使执行了工具，也可能没有机会再次请求
-        # 模型整理答案。补入明确的 assistant 提示，避免调用方拿不到最终可展示的文本。
+
+        # 达到上限后不再请求模型；补入明确的 assistant 提示，保证调用方仍得到可展示的结束文本。
         limit_message = (
             "Agent 已达到最大模型调用次数，请缩短任务或增加 max_agent_steps。"
         )
         messages.append(
             {"role": "assistant", "content": limit_message, "reasoning_content": ""}
         )
-        return limit_message
+        return LLMResponse(completion_text=limit_message, reasoning_content="")

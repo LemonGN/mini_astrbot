@@ -23,6 +23,8 @@ class HelloWorldCommandTests(unittest.TestCase):
                 str(EXAMPLE_ROOT / "main.py"),
                 "--provider",
                 "mock",
+                "--platform",
+                "terminal",
             ],
             input="/help\n/helloworld extra text\n/quit\n",
             text=True,
@@ -37,6 +39,7 @@ class HelloWorldCommandTests(unittest.TestCase):
             result.stdout,
         )
         self.assertNotIn("[agent]", result.stdout)
+        self.assertEqual(result.stdout.count("bot> [MiniAstrBot] Hello, learner,"), 3)
         self.assertIn("[shutdown] Event bus stopped.", result.stdout)
 
 
@@ -45,11 +48,10 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovery_registers_metadata_and_calls_lifecycle_hooks(self) -> None:
         """Load the external Star subclass and close it during termination."""
-        from data.plugins.helloworld.main import MyPlugin
-
         from astrbot_mini.api.star import Context
         from astrbot_mini.core.conversation_mgr import ConversationManager
         from astrbot_mini.core.star.star_manager import PluginManager
+        from data.plugins.helloworld.main import MyPlugin
 
         manager = PluginManager(Context(ConversationManager()))
         with (
@@ -57,7 +59,9 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(MyPlugin, "terminate", new_callable=AsyncMock) as terminate,
         ):
             await manager.reload()
-            plugin = next(item for item in manager.plugins if isinstance(item, MyPlugin))
+            plugin = next(
+                item for item in manager.plugins if isinstance(item, MyPlugin)
+            )
             self.assertEqual(plugin.plugin_metadata["name"], "helloworld")
             self.assertEqual(manager.handlers["helloworld"].__self__, plugin)
             self.assertIn("helloworld", manager.context.commands)
@@ -78,6 +82,8 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_mini.core.pipeline.context import PipelineContext
         from astrbot_mini.core.pipeline.scheduler import PipelineScheduler
         from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
+        from astrbot_mini.core.star.filter import CommandFilter
+        from astrbot_mini.core.star.star_handler import StarHandlerMetadata
         from astrbot_mini.core.star.star_manager import PluginManager
 
         replies = []
@@ -108,6 +114,9 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         conversations = ConversationManager()
         manager = PluginManager(Context(conversations))
         manager.handlers["twice"] = twice
+        manager.star_handlers.append(
+            StarHandlerMetadata(twice, [CommandFilter("twice")], "twice")
+        )
         agent = AsyncMock()
         scheduler = PipelineScheduler(
             PipelineContext(
@@ -115,6 +124,7 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         event = CapturingEvent(AstrBotMessage("/twice", "learner", "local"))
+        await scheduler.initialize()
         await scheduler.execute(event)
         self.assertEqual(replies, ["[MiniAstrBot] first", "[MiniAstrBot] second"])
         agent.run.assert_not_awaited()
@@ -128,6 +138,8 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_mini.core.pipeline.context import PipelineContext
         from astrbot_mini.core.pipeline.scheduler import PipelineScheduler
         from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
+        from astrbot_mini.core.star.filter import CommandFilter
+        from astrbot_mini.core.star.star_handler import StarHandlerMetadata
         from astrbot_mini.core.star.star_manager import PluginManager
 
         closed = []
@@ -163,12 +175,16 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         conversations = ConversationManager()
         manager = PluginManager(Context(conversations))
         manager.handlers["guarded"] = guarded
+        manager.star_handlers.append(
+            StarHandlerMetadata(guarded, [CommandFilter("guarded")], "guarded")
+        )
         scheduler = PipelineScheduler(
             PipelineContext(
                 AstrBotConfig(provider_name="mock"), manager, conversations, AsyncMock()
             )
         )
         event = FailingEvent(AstrBotMessage("/guarded", "learner", "local"))
+        await scheduler.initialize()
         with self.assertRaisesRegex(RuntimeError, "Transport disconnected"):
             await scheduler.execute(event)
         self.assertEqual(closed, [True])
@@ -182,6 +198,8 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_mini.core.pipeline.context import PipelineContext
         from astrbot_mini.core.pipeline.scheduler import PipelineScheduler
         from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
+        from astrbot_mini.core.star.filter import CommandFilter
+        from astrbot_mini.core.star.star_handler import StarHandlerMetadata
         from astrbot_mini.core.star.star_manager import PluginManager
 
         delivered = []
@@ -218,12 +236,16 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         conversations = ConversationManager()
         manager = PluginManager(Context(conversations))
         manager.handlers["guarded"] = guarded
+        manager.star_handlers.append(
+            StarHandlerMetadata(guarded, [CommandFilter("guarded")], "guarded")
+        )
         scheduler = PipelineScheduler(
             PipelineContext(
                 AstrBotConfig(provider_name="mock"), manager, conversations, AsyncMock()
             )
         )
         event = StoppingEvent(AstrBotMessage("/guarded", "learner", "local"))
+        await scheduler.initialize()
         await scheduler.execute(event)
         self.assertEqual(delivered, ["[MiniAstrBot] first"])
         self.assertEqual(progress, ["closed"])

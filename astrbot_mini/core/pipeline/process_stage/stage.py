@@ -1,85 +1,80 @@
-"""流水线第二站：根据事件选择插件命令或 Agent，并准备待发送结果。
+"""处理分流：把插件输出和普通聊天路由到对应的子阶段。
 
-本阶段不直接发送回复。每次把回复写入 event.result 后执行 yield，调度器便暂时
-转入“装饰 -> 发送”；下游完成后再恢复这里，从而支持一个插件连续产出多条回复。
+【第二阶段调整】第一阶段直接在此调用插件、读写历史、运行 Agent；现在本阶段只做协调。
+【第二阶段新增】StarRequestSubStage 负责插件调用，AgentRequestSubStage 负责模型请求。
+插件产出的 ProviderRequest 会转交 Agent；普通文本也先包装为同样的请求对象。
+本层的空 yield 交出执行权，真正的回复数据已存入 event.result。
 """
 
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
-from ...message.message_event_result import MessageEventResult
 from ...platform.astr_message_event import AstrMessageEvent
-from ..stage import Stage
+from ...provider.entities import ProviderRequest
+from ..context import PipelineContext
+from ..stage import Stage, register_stage
+from .method.agent_request import AgentRequestSubStage
+from .method.star_request import StarRequestSubStage
+
+logger = logging.getLogger(__name__)
 
 
-class ProcessStage(Stage):
-    """执行命令，或使用当前会话的历史消息运行 Agent。"""
+@register_stage
+class ProcessStage(Stage[None]):
+    """协调插件调用与 Agent 请求，把准备好的结果交给后续阶段。"""
 
-    async def process(self, event: AstrMessageEvent) -> AsyncGenerator[None, None]:
-        """准备一条或多条回复，并在 Agent 正常返回后更新会话历史。
+    async def initialize(self, ctx: PipelineContext) -> None:
+        """【第二阶段新增】创建两个子阶段并注入同一组共享服务。
 
         Args:
-            event: 已通过唤醒检查的事件，可能带有选中的命令处理器。
+            ctx: 生命周期组装的流水线上下文。
+        """
+        # 先由 Stage 保存 ctx；两个子阶段也注入同一个上下文，不另建管理器。
+        await super().initialize(ctx)
+        # 【第二阶段新增】子阶段归 ProcessStage 持有，不加入调度器的四个顶层阶段列表。
+        self.star_request_sub_stage = StarRequestSubStage()
+        self.agent_sub_stage = AgentRequestSubStage()
+        await self.star_request_sub_stage.initialize(ctx)
+        await self.agent_sub_stage.initialize(ctx)
+
+    async def process(self, event: AstrMessageEvent) -> AsyncGenerator[None, None]:
+        """选择插件、未知命令或普通聊天路径，并把结果交给下游发送。
+
+        Args:
+            event: 已经经过唤醒匹配的事件。
 
         Yields:
-            不携带数据的控制信号，通知调度器使用 event.result 执行装饰和发送。
-
-        Raises:
-            TypeError: 插件异步生成器产出的对象不是 MessageEventResult。
+            不携带数据的控制信号，通知调度器执行装饰与发送；回复数据位于 event.result。
         """
-        text = event.message_obj.message_str
-        if event.activated_handler is not None:
-            print(f"[plugin] Executing {text.split()[0]}; skipping the agent.")
-            # 处理器已绑定到具体插件实例；调用后可能得到协程，也可能得到异步生成器。
-            output = event.activated_handler(event)
-            if isinstance(output, AsyncGenerator):
-                # 外层调度器关闭本阶段时，这层 aclosing 也会关闭插件生成器，
-                # 使插件在 finally 中安排的清理逻辑得到执行。
-                async with aclosing(output):
-                    async for result in output:
-                        if not isinstance(result, MessageEventResult):
-                            raise TypeError(
-                                "Plugins must yield MessageEventResult values."
-                            )
-                        event.set_result(result)
-                        # 暂停本阶段，让调度器先装饰、发送这一次产出的回复。
+        logger.debug("[processStage_check] Received event:\n%s", event)
+        # 路径一：命令已经匹配到插件，交给插件子阶段；不能在这里再按普通文本重复请求模型。
+        if event.get_extra("activated_handlers"):
+            # aclosing 能够确保异步生成器在 break 的时候也能使用 finally 正常关闭
+            # 下面这两行是标准写法， output 是个异步上下文管理器， 对它for循环就对了
+            async with aclosing(self.star_request_sub_stage.process(event)) as output:
+                async for response in output:
+                    # 【第二阶段新增】插件产出的是模型请求数据，不是文本回复，需要先交给 Agent 准备结果。
+                    if isinstance(response, ProviderRequest):
+                        event.set_extra("provider_request", response)
+                        async with aclosing(  # 使用 aclosing来使用异步生成器
+                            self.agent_sub_stage.process(event)
+                        ) as agent:
+                            # Agent 子阶段已把回复放入 event.result；本层再 yield，把控制权交到调度器的装饰与发送阶段。
+                            async for _ in agent:
+                                yield
+                        if event.is_stopped():
+                            return
+                    else:
                         yield
-                        # 下游正常返回后清空待发送结果，下一次产出单独处理，
-                        # 避免沿用上一条已装饰的结果。
-                        event.result = None
-            else:
-                # /help、/sid 等协程命令自行调用 set_result()；等待它完成，
-                # 再统一让下游处理结果，即使命令未准备结果也可以安全经过后续阶段。
-                await output
+            return
+        # 路径二：没有匹配的斜杠命令就提示用法，不把未知命令加入模型历史。
+        if event.message_str.startswith("/"):
+            event.set_result(event.plain_result("未知命令，输入 /help 查看帮助。"))
+            yield
+            return
+        # 路径三：【第二阶段调整】普通聊天也包装成 ProviderRequest，与插件请求共用同一个 Agent 入口。
+        event.set_extra("provider_request", ProviderRequest(prompt=event.message_str))
+        async with aclosing(self.agent_sub_stage.process(event)) as output:
+            async for _ in output:
                 yield
-            return
-        if text.startswith("/"):
-            # 命令格式正确但未匹配到插件时，就地提示并返回，不写入模型聊天历史。
-            event.set_result(MessageEventResult("未知命令，输入 /help 查看帮助。"))
-            yield
-            return
-
-        # 使用包含平台和会话标识的键隔离历史，避免不同来源的对话混在一起。
-        session_id = event.unified_msg_origin
-        # get_history() 返回深拷贝；Agent 在这个工作副本上追加协议消息，
-        # 本次请求失败时可以舍弃副本，不会留下半次工具调用等不完整记录。
-        messages = self.ctx.conversation_manager.get_history(session_id)
-        print(f"[conversation] Loaded {len(messages)} history messages.")
-        messages.append({"role": "user", "content": text})
-        try:
-            # run() 会把 assistant、tool_calls、tool 和最终回答追加到 messages，
-            # 返回值 answer 则只有最终展示给用户的文本。
-            answer = await self.ctx.agent_runner.run(
-                messages, max_steps=self.ctx.config.max_agent_steps
-            )
-        except RuntimeError as exc:
-            print("[provider] Request failed; keeping the saved history unchanged.")
-            # 将错误说明作为本次回复送往下游，但不提交这次修改过的会话副本。
-            event.set_result(MessageEventResult(str(exc)))
-            yield
-            return
-        # 保存发生在回复装饰之前，因此模型历史不会包含终端展示用的机器人前缀。
-        self.ctx.conversation_manager.save_history(session_id, messages)
-        print("[conversation] Saved complete assistant and tool message history.")
-        event.set_result(MessageEventResult(answer))
-        yield

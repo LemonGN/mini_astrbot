@@ -1,5 +1,7 @@
 """平台适配器的公共部分：只负责把标准事件放进队列。"""
 
+# 【第一阶段已有】平台提交队列的接口保持不变；【第二阶段调整】消费端改为创建事件任务。
+# put_nowait 只完成入队，既不会直接调用调度器，也不保证消息已处理。
 import asyncio
 
 from .astr_message_event import AstrMessageEvent

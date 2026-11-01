@@ -5,12 +5,14 @@ PluginManager 扫描此目录并导入模块后，创建 MyPlugin 并等待 init
 这里使用 astrbot_mini.api，不依赖大项目的 astrbot 包。
 """
 
+# 【第二阶段调整】插件写法不变，产出的结果现在由 StarRequestSubStage 接收，再交给外层调度器。
+# 三次 yield 用于观察暂停和恢复；发送三条回复并不需要插件自己调用 send。
+import asyncio
 from collections.abc import AsyncGenerator
 
 from astrbot_mini.api import logger
 from astrbot_mini.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot_mini.api.star import Context, Star, register
-import asyncio
 
 
 # 类装饰器记录插件信息；导入模块时执行它，不代表此时已经收到用户消息。
@@ -42,7 +44,7 @@ class MyPlugin(Star):
         """产出问候结果，交给后续流水线阶段添加机器人名称并发送。
 
         async def 中包含 yield，因此调用此方法得到异步生成器，而不是普通协程。
-        ProcessStage 使用 async for 读取结果，再由调度器驱动后续装饰与发送阶段。
+        【第二阶段调整】StarRequestSubStage 使用 async for 读取数据，ProcessStage 再暂停让调度器发送。
 
         Args:
             event: 当前命令事件，提供发送者信息、原始文本和简化消息链。
@@ -59,13 +61,18 @@ class MyPlugin(Star):
             "HelloWorld received a message chain with %d item(s).", len(message_chain)
         )
         # plain_result 只创建结果对象，yield 将它交回框架，不会在插件里直接打印回复。
-        # yield 可以通过生产器迭代，进而多次发出信息
-        # 后续阶段发送完这一条结果后，框架才继续迭代；本例随后到达函数末尾。
-        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}!（第一次）")  
-        await asyncio.sleep(2)
-        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}!（第二次）")  
-        await asyncio.sleep(2)
-        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}! (第三次)")  
+        # yield 先交出第一条数据；下游发送完成后才恢复到 sleep，再继续第二、第三条。
+        # 因此等待时间属于同一条事件的插件执行过程，completed 要等三条都处理完才置位。
+        # 注意： 插件里，还是直接通过 yield 返回结果的， 结果类型是 MessageEventResult/ ProviderRequest
+        # （这两个类型可以同时混着用也没问题， 例如可以先调用模型， 然后从event里拿到回复再决定下一步）
+        # （那么， 是不是也可以调用astrbot上已安装的工具？ ）
+        # 对于前者，在StarRequestSubStage中装进result里边
+        # 对于后者，在StarRequestSubStage中继续yield出去， 到ProcessStage中，交给AgentRequestSubStage请求到结果，再装进result里边
+        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}!（第一次）")
+        await asyncio.sleep(0.5)
+        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}!（第二次）")
+        await asyncio.sleep(0.5)
+        yield event.plain_result(f"Hello, {user_name}, 你发了 {message_str}! (第三次)")
 
     async def terminate(self) -> None:
         """由插件管理器在卸载或退出时等待执行，本例只记录销毁日志。

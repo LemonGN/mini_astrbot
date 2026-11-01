@@ -2,11 +2,23 @@
 
 生命周期先等待 initialize() 完成，再把 get_provider() 返回的实例交给 Agent。
 这样，Agent 无须了解 API 密钥、SDK 导入和不同模型服务的构造方式。
+
+
+# 注意： 延迟导入： 先让软件运行起来， 缺什么通过抛出异常来提醒
+# 延迟导入让离线教学模式在未安装 SDK 的环境中也能运行。因为毕竟不是没有sdk就没法用miniastrbot了
+
+提供商适配器管理器(ProviderManager)负责根据配置创建 指定的提供商适配器（例如 DeepseekProvider）的实例
+
+
 """
+
+import logging
 
 from ..config import AstrBotConfig
 from .provider import Provider
 from .sources.mock_source import MockProvider
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderManager:
@@ -19,6 +31,7 @@ class ProviderManager:
             config: 模型服务的选择，以及 DeepSeek 的密钥、地址、模型等配置。
         """
         self.config = config
+        # 先保存“尚未初始化”的状态；只有 initialize 成功后，get_provider 才允许取出实例。
         self.provider: Provider | None = None
 
     async def initialize(self) -> None:
@@ -30,7 +43,7 @@ class ProviderManager:
         if self.config.provider_name == "mock":
             # Mock 只依赖标准库；这个分支不会导入 OpenAI SDK，也不需要密钥。
             self.provider = MockProvider()
-            print("[provider] MockProvider initialized; no API key is required.")
+            logger.info("[provider] MockProvider initialized; no API key is required.")
         elif self.config.provider_name == "deepseek":
             # 用户选择真实服务时，配置错误必须显式暴露，避免误以为已调用真实模型。
             if not self.config.deepseek_api_key.strip():
@@ -39,7 +52,7 @@ class ProviderManager:
                     "Use --provider mock for offline practice."
                 )
             try:
-                # 延迟导入让离线教学模式在未安装 SDK 的环境中也能运行。
+                # 延迟导入让离线教学模式在未安装 SDK 的环境中也能运行。因为毕竟不是没有sdk就没法用miniastrbot了
                 from .sources.deepseek_source import DeepSeekProvider
             except ImportError:
                 raise RuntimeError(
@@ -47,8 +60,8 @@ class ProviderManager:
                     "-r mini_astrbot/requirements.txt"
                 ) from None
             self.provider = DeepSeekProvider(self.config)
-            print(
-                f"[provider] DeepSeek initialized: model={self.config.deepseek_model}"
+            logger.info(
+                "[provider] DeepSeek initialized: model=%s", self.config.deepseek_model
             )
         else:
             raise RuntimeError("Unknown provider; choose deepseek or mock.")
@@ -69,4 +82,5 @@ class ProviderManager:
         """
         if self.provider is None:
             raise RuntimeError("ProviderManager must be initialized first.")
+        # 返回同一个 Provider 实例的引用，不创建第二个客户端；Runner 因而无须了解密钥或 SDK 构造。
         return self.provider

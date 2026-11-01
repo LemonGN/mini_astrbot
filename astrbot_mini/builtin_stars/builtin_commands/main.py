@@ -1,57 +1,74 @@
-"""通过 Star 插件机制实现 /help、/sid 和 /reset 三个内置命令。
+"""内置命令插件：与外部插件走同一套发现、匹配和调用流程。
 
-这些命令和独立插件使用同一套加载、匹配、执行流程。命令方法只准备结果，
-后续 ResultDecorateStage 统一添加机器人名称，RespondStage 负责发送。
+/help、/sid、/reset 原来就有；【第二阶段新增】/ask 将命令正文包装为 ProviderRequest。
+Main 与 Hello World 的 MyPlugin 都继承 Star，不享有绕过流水线直接发送的特殊路径。
 """
 
-from ...core.message.message_event_result import MessageEventResult
-from ...core.platform.astr_message_event import AstrMessageEvent
-from ...core.star.base import Star
-from ...core.star.filter import command
+from collections.abc import AsyncGenerator
+
+from ...api.event import AstrMessageEvent, MessageEventResult, filter
+from ...api.provider import ProviderRequest
+from ...api.star import Star
 
 
 class Main(Star):
-    """提供基础命令，继承 Star 后直接使用 self.context 中的共享服务。"""
+    """通过公共插件 API 准备纯文本回复或模型请求。"""
 
-    @command("help")
+    @filter.command("help")
     async def help(self, event: AstrMessageEvent) -> None:
-        """准备帮助文本，包括固定说明和实际加载成功的命令列表。
+        """显示实际加载的命令列表，不直接调用发送接口。
 
         Args:
-            event: 当前 /help 消息事件，回复保存在事件上交给后续阶段发送。
+            event: 当前帮助命令事件，回复保存在其 result 中。
         """
-        # set_result 只保存 MessageEventResult，不在这里调用平台的发送接口。
-        # commands 来自 PluginManager，独立插件的命令也会包含在动态列表中。
         event.set_result(
-            MessageEventResult(
-                "/help：帮助；/sid：会话信息；/reset：清空历史；/quit：退出。\n"
+            event.plain_result(
+                "/help：帮助；/sid：会话信息；/reset：清空历史；/ask 正文：请求模型；/quit：退出。\n"
                 f"已加载命令：{'、'.join('/' + name for name in self.context.commands)}。\n"
                 "普通消息交给当前配置的模型；输入 calc 12 + 30 可观察工具调用。"
             )
         )
 
-    @command("sid")
+    @filter.command("sid")
     async def sid(self, event: AstrMessageEvent) -> None:
-        """返回当前会话标识与发送者标识，便于观察消息归属。
+        """分别展示统一会话标识和发送者标识，便于观察消息归属。
 
         Args:
-            event: 包含平台、会话和发送者信息的 /sid 消息事件。
+            event: 包含平台、会话和发送者信息的命令事件。
         """
-        # UMO 是跨平台统一的会话标识，也是 ConversationManager 存取历史的键。
-        # UID 只表示发送者；两者用途不同，因此分别展示。
         event.set_result(
-            MessageEventResult(
+            event.plain_result(
                 f"UMO: {event.unified_msg_origin}\nUID: {event.message_obj.sender_id}"
             )
         )
 
-    @command("reset")
+    @filter.command("reset")
     async def reset(self, event: AstrMessageEvent) -> None:
-        """清空当前会话的内存历史，并准备成功提示。
+        """通过共享服务清空当前会话，其他会话不受影响。
 
         Args:
-            event: 用 unified_msg_origin 指明待清空会话的 /reset 消息事件。
+            event: 用 unified_msg_origin 指定要清空历史的会话。
         """
-        # 通过共享服务操作历史，不直接触碰模型或其他会话；重置后下次聊天从空历史开始。
         self.context.conversation_manager.clear(event.unified_msg_origin)
-        event.set_result(MessageEventResult("当前会话历史已清空。"))
+        event.set_result(event.plain_result("当前会话历史已清空。"))
+
+    # 【第二阶段新增命令】保留在普通插件机制内，用来观察插件如何把模型请求交给框架。
+    @filter.command("ask")
+    async def ask(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[ProviderRequest | MessageEventResult, None]:
+        """【第二阶段新增】用插件产出的请求对象进入框架统一的 Agent 路径。
+
+        Args:
+            event: 包含命令和后续请求正文的事件。
+
+        Yields:
+            有正文时产出 ProviderRequest；缺正文时产出用法提示 MessageEventResult。
+        """
+        # 只按第一次空白切开，命令后整个正文作为 prompt；例如 /ask calc 12 + 30 保留完整表达式。
+        parts = event.message_str.split(maxsplit=1)
+        if len(parts) == 1:
+            yield event.plain_result("用法：/ask 正文，例如 /ask calc 12 + 30。")
+            return
+        # yield 的是请求数据，不是回答；由 ProcessStage 接收后进入 Agent，插件自己不调用 SDK。
+        yield event.request_llm(prompt=parts[1])

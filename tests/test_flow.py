@@ -21,7 +21,16 @@ class MessageFlowTests(unittest.TestCase):
             Captured UTF-8 output from the application.
         """
         result = subprocess.run(
-            [sys.executable, "-X", "utf8", str(ENTRY_POINT), "--provider", "mock"],
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(ENTRY_POINT),
+                "--provider",
+                "mock",
+                "--platform",
+                "terminal",
+            ],
             input="\n".join(messages) + "\n",
             text=True,
             encoding="utf-8",
@@ -29,6 +38,7 @@ class MessageFlowTests(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[INFO]", result.stdout)
         self.assertIn("[shutdown] Event bus stopped.", result.stdout)
         return result.stdout
 
@@ -65,6 +75,19 @@ class MessageFlowTests(unittest.TestCase):
         self.assertIn("Event stopped; skipping remaining stages.", output)
         self.assertNotIn("[pipeline] ProcessStage", output)
         self.assertNotIn("bot>", output)
+
+    def test_plugin_request_uses_prompt_and_shared_conversation(self) -> None:
+        """Send /ask through the Agent without storing the command prefix."""
+        output = self.run_chat(["/ask hello", "second", "/quit"])
+        self.assertIn("你说的是「hello」", output)
+        self.assertIn("你上一条说的是「hello」", output)
+        self.assertNotIn("你说的是「/ask hello」", output)
+
+    def test_empty_plugin_request_shows_usage_without_model(self) -> None:
+        """Treat missing prompt text as a plugin reply rather than a chat turn."""
+        output = self.run_chat(["/ask", "/quit"])
+        self.assertIn("用法：/ask 正文", output)
+        self.assertNotIn("[agent]", output)
 
 
 if __name__ == "__main__":

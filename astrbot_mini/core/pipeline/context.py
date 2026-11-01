@@ -1,7 +1,8 @@
-"""把生命周期创建的服务集中交给流水线，避免每个阶段重复创建组件。
+"""流水线可使用的共享服务集合，通过构造参数注入已有对象。
 
-这里的 Context 是依赖的集合，不保存单条消息的处理进度；消息、命令处理器、
-待发送结果和停止标记都放在 AstrMessageEvent 中。两个对象的职责可以结合阅读。
+本数据类一直存在；【第二阶段调整】plugin_manager 现在提供处理器元数据，
+Agent 请求与历史读写迁入 AgentRequestSubStage，但仍使用这里保存的同一组服务。
+Context 保存“可以使用谁”，AstrMessageEvent 保存“这条消息处理到哪里”。
 """
 
 from dataclasses import dataclass
@@ -14,16 +15,16 @@ from ..star.star_manager import PluginManager
 
 @dataclass
 class PipelineContext:
-    """保存所有阶段共享的组件引用。
+    """保存流水线各阶段共享的服务引用，不保存当前消息的临时状态。
 
     Attributes:
-        config: 应用配置，例如回复前缀中的机器人名称和 Agent 最大调用步数。
-        plugin_manager: 提供“命令名 -> 已绑定插件实例的方法”的查找表。
-        conversation_manager: 按会话读取、保存和清空历史消息。
-        agent_runner: 运行“请求模型 -> 执行工具 -> 再请求模型”的循环。
+        config: 回复前缀、模型步数上限等运行配置。
+        plugin_manager: 提供已初始化插件与处理器元数据的管理器。
+        conversation_manager: 以 UMO 为键的历史服务。
+        agent_runner: 持有所选 Provider 与可用工具的 Agent 执行器。
     """
 
-    # dataclass 自动生成构造方法；传入的是现有服务对象，并不会复制这些服务。
+    # dataclass 自动生成构造函数，字段保存传入对象的引用；不会深拷贝这些管理器或 Runner。
     config: AstrBotConfig
     plugin_manager: PluginManager
     conversation_manager: ConversationManager

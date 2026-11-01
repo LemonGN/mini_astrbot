@@ -1,59 +1,94 @@
-"""按照显式顺序执行阶段，并在生成器暂停时先处理它后面的阶段。
+"""调度器：连接各阶段，并在生成器暂停时递归执行它的下游。
 
-例如 ProcessStage 每产出一条回复，调度器就先执行“装饰 -> 发送”，完成后再回到
-ProcessStage 继续取下一条。这个递归过程使插件可以连续 yield 多条独立回复。
+【第二阶段调整】构造函数只保存上下文，initialize() 再按注册表和名称顺序初始化阶段。
+洋葱式递归与 aclosing 清理在第一阶段就已存在：一次 yield → 一次下游 → 恢复生成器。
+建议对 /helloworld 打断点，观察同一 event 怎样依次经过三次“装饰 → 发送”。
 """
 
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
 from ..platform.astr_message_event import AstrMessageEvent
+from .bootstrap import ensure_builtin_stages_registered
 from .context import PipelineContext
+from .stage import Stage, registered_stages
 from .stage_order import STAGES_ORDER
+
+logger = logging.getLogger(__name__)
 
 
 class PipelineScheduler:
-    """为普通协程串联后续阶段，为异步生成器的每次产出执行一次后续阶段。"""
+    """初始化注册阶段，并通过递归与生成器暂停点驱动流水线。"""
 
     def __init__(self, context: PipelineContext) -> None:
-        """按声明顺序创建阶段实例，并为它们传入同一个上下文。
+        """保存上下文，异步阶段初始化留给 initialize。
 
         Args:
-            context: 流水线共享的配置、插件管理器、会话管理器和 Agent。
+            context: 生命周期创建的共享配置与各服务引用。
         """
-        # 这里只创建对象，不处理消息；真正的阶段调用发生在 execute() 中。
-        self.stages = [stage_type(context) for stage_type in STAGES_ORDER]
+        self.ctx = context
+        # 【第二阶段调整】构造时只准备容器，实际创建与异步初始化放入 initialize。
+        self.stages: list[Stage[None]] = []
+
+    async def initialize(self) -> None:
+        """【第二阶段新增】按名称顺序创建并异步初始化所有注册阶段。
+
+        Raises:
+            RuntimeError: 注册的阶段名与执行顺序表不一致，或存在同名注册。
+        """
+        ensure_builtin_stages_registered()
+        # 注册顺序由导入过程决定，执行顺序由 STAGES_ORDER 决定；用名称索引把两者解耦。
+        by_name = {
+            stage.__name__: stage for stage in registered_stages
+        }  # 根据名字索引类
+        # 同时检查缺失、多余和同名注册，避免阶段被静默跳过或覆盖。
+        # 注意 set() 是将一个东西转变成集合  set([1,2]) = {1, 2}  如果是字典那就取key
+        if set(by_name) != set(STAGES_ORDER) or len(by_name) != len(registered_stages):
+            raise RuntimeError("Stage registry must match STAGES_ORDER exactly.")
+        self.stages.clear()
+        for name in STAGES_ORDER:
+            # 这里才从类创建本次流水线的阶段实例；同一个实例会处理多条事件。
+            stage = by_name[name]()  # 创建实例
+            # 所有阶段共享同一个 ctx；ProcessStage 还会在此初始化自己持有的两个子阶段。
+            await stage.initialize(self.ctx)
+            self.stages.append(stage)
 
     async def execute(self, event: AstrMessageEvent, from_stage: int = 0) -> None:
-        """从指定阶段开始处理事件，直到阶段结束或事件被停止。
+        """执行指定阶段及其下游，在每次 yield 后先运行下游再恢复生成器。
 
         Args:
-            event: 同一条入站消息及其处理状态，递归调用始终传递同一个对象。
-            from_stage: 本次执行的起始索引；递归时加一，以处理当前阶段的后续阶段。
+            event: 所有递归分支共享的同一事件对象。
+            from_stage: 本次递归要开始处理的阶段下标，外部调用通常使用默认值。
+
+        Raises:
+            RuntimeError: 尚未调用 initialize，没有可执行的阶段实例。
         """
-        # 到达列表末尾意味着一次下游处理完成；stopped 则要求立即停止继续传播。
-        if from_stage >= len(self.stages) or event.stopped:
+        if not self.stages:
+            raise RuntimeError("PipelineScheduler must be initialized first.")
+        # 递归终点：已越过最后阶段说明本次下游结束；stopped 则要求停止当前事件传播。
+        if from_stage >= len(self.stages) or event.is_stopped():
             return
         stage = self.stages[from_stage]
-        print(f"[pipeline] {type(stage).__name__}")
+        logger.info("[pipeline] %s", type(stage).__name__)
+        # 调用方法只得到协程或异步生成器对象，此时尚未执行它的函数体。
         operation = stage.process(event)
         if isinstance(operation, AsyncGenerator):
-            # aclosing 保证正常结束、break 或下游异常时都关闭这个生成器，
-            # 使生成器中的 finally 有机会释放资源，而不依赖垃圾回收的时机。
+            # 原有机制：提前 break、下游异常或取消时显式关闭生成器，及时执行内部 finally。
             async with aclosing(operation):
+                # 本层收到的是“可以执行下游”的控制信号；回复早已写在共享的 event.result 上。
                 async for _ in operation:
-                    # yield 的值本身不承载回复；回复已经写进共享的 event.result。
-                    if event.stopped:
+                    if event.is_stopped():
                         break
+                    # 先递归执行当前阶段之后的所有阶段；返回后，async for 才让当前生成器从 yield 处恢复。
                     await self.execute(event, from_stage + 1)
-                    # 下游也可能停止事件。此时直接关闭生成器，不能恢复 yield 后
-                    # 的普通代码，否则已停止的插件仍可能继续执行副作用或产出回复。
-                    if event.stopped:
+                    # 下游也可能停止事件；再次检查后直接关闭生成器，避免恢复 yield 后的普通业务代码。
+                    if event.is_stopped():
                         break
         else:
-            # 调用 async def 只得到协程对象，await 才驱动它执行到完成。
+            # 普通协程阶段没有暂停产出的接口：等待它完成，再继续后面的阶段。
             await operation
-            if event.stopped:
-                print("[pipeline] Event stopped; skipping remaining stages.")
+            if event.is_stopped():
+                logger.info("[pipeline] Event stopped; skipping remaining stages.")
                 return
             await self.execute(event, from_stage + 1)

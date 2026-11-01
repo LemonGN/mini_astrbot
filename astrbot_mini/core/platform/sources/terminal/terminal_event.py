@@ -1,5 +1,6 @@
 """实现终端平台的发送动作，接收流水线已经准备好的回复结果。"""
 
+# 【第一阶段已有】通用事件负责保存状态，终端子类只实现传输动作；新增阶段不需要修改它。
 from ....message.message_event_result import MessageEventResult
 from ...astr_message_event import AstrMessageEvent
 

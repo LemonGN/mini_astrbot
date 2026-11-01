@@ -1,5 +1,7 @@
 # Mini AstrBot：可运行的原理学习版
 
+> 当前实现已增加 Flask 网页适配器和多会话并发实验页面。网页启动方式与新调用链见 [架构学习文档：Flask 网页并发实验](README_ARCHITECTURE.md#flask-web)。本文其余内容保留为第一阶段学习记录。
+
 这个小程序保留 AstrBot 的主要分层和命名：启动器、生命周期、平台适配器、事件总线、流水线、Star 插件、Provider、Agent 和会话历史。
 
 先运行，再带着一条消息读代码。需要 Python 3.10 或更高版本，无须启动原版 AstrBot。默认使用真实 DeepSeek API，也保留无需密钥的离线模拟模式。
