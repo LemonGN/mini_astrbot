@@ -2,3 +2,7 @@
 __pycache__/
 .ruff_cache/
 data/config/
+
+# Keep local environment credentials out of Git.
+.env
+.env.*
