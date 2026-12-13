@@ -141,6 +141,7 @@ python -X utf8 mini_astrbot/main.py --provider mock
 
 内层包使用 `astrbot_mini`，便于和原项目的 `astrbot` 区分。
 
+```text
 mini_astrbot/
 ├── main.py                             # Entry point and provider selection / 入口点与 provider 选择
 ├── README.md                           # Learning guide / 学习指南
@@ -192,6 +193,8 @@ mini_astrbot/
         │       └── mock_source.py      # Deterministic offline responses / 确定性的离线响应
         └── agent/runners/
             └── tool_loop_agent_runner.py # Model -> tool -> model / 模型 -> 工具 -> 模型
+```
+
 ## 5. 第一遍只看启动过程
 
 按顺序打开：
