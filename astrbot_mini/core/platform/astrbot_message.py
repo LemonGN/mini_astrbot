@@ -4,6 +4,8 @@
 # TerminalAdapter 创建消息后，再把它作为引用包装进 AstrMessageEvent。
 from dataclasses import dataclass
 
+from .message_type import MessageType
+
 
 @dataclass
 class AstrBotMessage:
@@ -21,3 +23,6 @@ class AstrBotMessage:
     message_str: str
     sender_id: str
     session_id: str
+    # 【第三次调整】消息数据增加标准类别与群标识，供消息类别过滤器读取。
+    type: MessageType = MessageType.FRIEND_MESSAGE
+    group_id: str = ""

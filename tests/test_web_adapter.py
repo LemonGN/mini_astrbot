@@ -1,6 +1,8 @@
-"""Verify Flask HTTP transport through the real message-processing pipeline."""
+"""通过实际消息流水线验证 Flask 的 HTTP 传输行为。"""
 
 import asyncio
+import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -19,13 +21,14 @@ from astrbot_mini.core.core_lifecycle import AstrBotCoreLifecycle
 
 @unittest.skipIf(flask is None, "Install mini_astrbot/requirements.txt to test Flask.")
 class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
-    """Exercise a real HTTP server sharing one EventBus and session manager."""
+    """验证实际 HTTP 服务与共享 EventBus、会话管理器之间的协作。"""
 
     async def asyncSetUp(self) -> None:
-        """Start the application with Flask on an OS-selected local port."""
+        """启动应用，让操作系统为 Flask 分配本地端口。"""
         self.lifecycle = AstrBotCoreLifecycle()
+        # 【第三次调整】显式使用无管理员配置，避免环境变量影响普通成员的权限断言。
         await self.lifecycle.initialize(
-            AstrBotConfig(provider_name="mock", platform_name="web", web_port=0)
+            AstrBotConfig(provider_name="mock", platform_name="web", web_port=0, admins_id=[])
         )
         self.adapter = self.lifecycle.platform_manager.adapter
         self.running = asyncio.create_task(self.lifecycle.start())
@@ -35,21 +38,21 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def asyncTearDown(self) -> None:
-        """Stop HTTP and message tasks before releasing plugin resources."""
+        """先停止 HTTP 与消息任务，再释放插件资源。"""
         await self.client.aclose()
         self.running.cancel()
         await asyncio.gather(self.running, return_exceptions=True)
         await self.lifecycle.stop()
 
     async def collect(self, request_ids: set[str], client_id: str = "browser") -> list:
-        """Poll until all requested messages have finished.
+        """持续轮询，直到要求的消息全部处理结束。
 
         Args:
-            request_ids: Message identifiers whose completions must be observed.
-            client_id: Browser update stream to inspect.
+            request_ids: 需要等待完成通知的消息标识集合。
+            client_id: 要检查的浏览器通知流。
 
         Returns:
-            Ordered queue, reply, and completion notifications for the browser.
+            按顺序排列的浏览器入队、回复和完成通知。
         """
         deadline = asyncio.get_running_loop().time() + 5
         while asyncio.get_running_loop().time() < deadline:
@@ -69,29 +72,112 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.fail("Timed out waiting for browser message completion.")
 
     async def test_page_and_assets_are_served_by_flask(self) -> None:
-        """Serve a buildless page and its local CSS and JavaScript assets."""
+        """验证无需构建的页面及本地 CSS、JavaScript 资源能正常返回。"""
         page = await self.client.get("/")
         self.assertEqual(page.status_code, 200)
+        self.assertIn("插件学习工作台", page.text)
         self.assertIn("多会话并发实验室", page.text)
-        for asset in ("app.js", "style.css"):
+        # 【第三次调整】静态资源测试覆盖本轮新增的学习示例数据模块。
+        for asset in ("app.js", "learning.js", "style.css"):
             response = await self.client.get(f"/static/{asset}")
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.text)
         self.assertIsInstance(self.adapter.app, flask.Flask)
 
+    # 【第三次调整】新增测试：页面目录与实际声明一致，且不包含配置值或模型密钥。
+    async def test_learning_catalog_matches_loaded_declarations(self) -> None:
+        """页面只展示实际注册信息，不包含插件配置值或模型密钥。"""
+        page = await self.client.get("/")
+        catalog = json.loads(re.search(r'id="learning-catalog">(.*?)</script>', page.text, re.S).group(1))
+        self.assertEqual(catalog["provider"], "mock")
+        self.assertEqual(catalog["sender_id"], "browser-learner")
+        self.assertFalse(catalog["is_admin"])
+        self.assertEqual(len(catalog["plugins"]), len(self.lifecycle.plugin_manager.plugins))
+        plugins = {plugin["name"]: plugin for plugin in catalog["plugins"]}
+        command = next(item for item in plugins["commands_lab"]["commands"] if "/lab greet" in item["names"])
+        self.assertIn("/实验 问候", command["names"])
+        self.assertIn("<name: str>", command["usage"])
+        self.assertIn("[count: int = 1]", command["usage"])
+        self.assertTrue(plugins["commands_lab"]["configurable"])
+        self.assertNotIn("greeting", plugins["commands_lab"])
+        self.assertIn("OnLLMRequestEvent", plugins["llm_lab"]["hooks"])
+        self.assertEqual(plugins["llm_lab"]["tools"][0]["name"], "greet_user")
+        self.assertEqual([item["priority"] for item in plugins["events_lab"]["listeners"]], [100, 0])
+        self.assertNotIn("deepseek_api_key", page.text)
+        self.assertEqual(page.headers["Cache-Control"], "no-store")
+
+    # 【第三次调整】新增测试：元数据中的 HTML 字符只作为 JSON 数据嵌入页面。
+    async def test_catalog_safely_embeds_plugin_metadata(self) -> None:
+        """元数据中的 HTML 字符只作为 JSON 数据显示，不插入脚本。"""
+        malicious = '</script><script>alert("metadata")</script>'
+        self.adapter.catalog["plugins"][0]["desc"] = malicious
+        page = await self.client.get("/")
+        self.assertNotIn(malicious, page.text)
+        catalog = json.loads(re.search(r'id="learning-catalog">(.*?)</script>', page.text, re.S).group(1))
+        self.assertEqual(catalog["plugins"][0]["desc"], malicious)
+
+    # 【第三次调整】新增测试：通过 HTTP 验证命令、过滤、钩子、工具和权限拒绝。
+    async def test_learning_examples_use_real_pipeline_over_http(self) -> None:
+        """通过实际 HTTP 验证参数、过滤、钩子、工具及权限错误的回复。"""
+        commands = next(plugin for plugin in self.lifecycle.plugin_manager.plugins if plugin.plugin_metadata.get("name") == "commands_lab")
+        commands.config["greeting"] = "你好"
+        samples = {
+            "typed": "/lab greet 小明 2",
+            "alias": "/实验 问候 小红",
+            "observe": "observe: 测试消息",
+            "hooks": "/study 插件如何运行",
+            "plugin-tool": "/tool_demo 小明",
+            "bad-argument": "/lab greet 小明 wrong",
+            "denied": "/lab settings greeting Hi",
+        }
+        for request_id, text in samples.items():
+            response = await self.client.post("/api/messages", json={
+                "client_id": "browser", "request_id": request_id,
+                "session_id": "A", "text": text,
+            })
+            self.assertEqual(response.status_code, 202)
+        updates = await self.collect(set(samples))
+        replies = {
+            request_id: [item["text"] for item in updates if item["request_id"] == request_id and item["type"] == "reply"]
+            for request_id in samples
+        }
+        self.assertEqual(replies["typed"], ["[MiniAstrBot] 你好，小明！"] * 2)
+        self.assertEqual(replies["alias"], ["[MiniAstrBot] 你好，小红！"])
+        self.assertIn("先标注再回复", replies["observe"][0])
+        self.assertEqual(len(replies["hooks"]), 3)
+        self.assertIn("[学习示例]", replies["hooks"][1])
+        self.assertIn("命令恢复执行", replies["hooks"][2])
+        self.assertIn("Hello, 小明! Session: web:FriendMessage:A", replies["plugin-tool"][0])
+        self.assertIn("Invalid argument count", replies["bad-argument"][0])
+        self.assertIn("Permission denied", replies["denied"][0])
+        completions = {item["request_id"]: item for item in updates if item["type"] == "completed"}
+        for request_id in ("observe", "bad-argument", "denied"):
+            self.assertTrue(completions[request_id]["stopped"])
+            self.assertIsNone(completions[request_id]["error"])
+
+    # 【第三次调整】新增测试：浏览器管理员身份只能来自服务端运行配置。
+    async def test_browser_admin_identity_comes_from_runtime_configuration(self) -> None:
+        """浏览器管理员身份取自服务端配置，不接受页面自行声明。"""
+        core = AstrBotCoreLifecycle()
+        self.addAsyncCleanup(core.stop)
+        await core.initialize(AstrBotConfig(provider_name="mock", platform_name="web", admins_id=["browser-learner"]))
+        page = core.platform_manager.adapter.app.test_client().get("/").get_data(as_text=True)
+        catalog = json.loads(re.search(r'id="learning-catalog">(.*?)</script>', page, re.S).group(1))
+        self.assertTrue(catalog["is_admin"])
+
     async def test_other_session_replies_while_same_session_waits(self) -> None:
-        """Observe concurrency without relying on wall-clock speed or sleeps."""
+        """通过显式同步验证并发顺序，不依赖运行速度或固定等待时间。"""
         entered = asyncio.Event()
         release = asyncio.Event()
 
         async def paused(event):
-            """Hold session A after delivering its first reply.
+            """会话 A 发送第一条回复后，等待测试明确允许继续。
 
             Args:
-                event: Current message event.
+                event: 当前消息事件。
 
             Yields:
-                Replies before and after the explicit synchronization point.
+                分别位于显式同步点之前和之后的回复。
             """
             yield event.plain_result("first")
             entered.set()
@@ -154,7 +240,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_histories_are_isolated_and_reset_uses_the_shared_manager(
         self,
     ) -> None:
-        """Preserve normal Agent behavior behind the new HTTP adapter."""
+        """验证 HTTP 入口仍保留正常的 Agent 和会话历史行为。"""
         samples = (
             ("first", "A", "first"),
             ("second", "A", "second"),
@@ -192,7 +278,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_polling_is_cursor_based_and_private_to_the_requesting_browser(
         self,
     ) -> None:
-        """Do not duplicate a submitted message or mix browser update streams."""
+        """验证重复提交不会重复处理，不同浏览器的通知流互不混用。"""
         payload = {
             "client_id": "browser",
             "request_id": "once",
@@ -219,7 +305,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_requests_do_not_enqueue_and_empty_input_completes(
         self,
     ) -> None:
-        """Reject invalid HTTP data without breaking subsequent messages."""
+        """拒绝无效的 HTTP 数据，同时不影响后续消息。"""
         payload = {
             "client_id": "browser",
             "request_id": "invalid",
@@ -256,15 +342,15 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(updates[-1]["stopped"])
 
     async def test_shutdown_reclaims_waiters_and_stops_http(self) -> None:
-        """Cancel an active plugin before closing the shared services."""
+        """关闭共享服务之前，先取消仍在执行的插件任务。"""
         entered = asyncio.Event()
         hold = asyncio.Event()
 
         async def blocked(event):
-            """Remain active until lifecycle cancellation.
+            """保持执行，直到生命周期管理器取消当前任务。
 
             Args:
-                event: Current message event.
+                event: 当前消息事件。
             """
             entered.set()
             await hold.wait()

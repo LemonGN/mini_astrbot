@@ -11,13 +11,18 @@ from typing import Any
 
 @dataclass
 class ProviderRequest:
-    """Describe an Agent request without storing its response.
+    """描述提交给 Agent 的请求，不在请求对象中保存响应。
 
     Attributes:
-        prompt: User message submitted to the Agent.
+        prompt: 提交给 Agent 的用户消息。
+        system_prompt: 仅用于本次请求的附加系统指令。
+        contexts: 显式指定的上下文；为 None 时加载当前会话历史。
     """
 
     prompt: str
+    # 【第三次调整】原有 ProviderRequest 增加请求专属系统指令和可显式覆盖的上下文。
+    system_prompt: str = ""
+    contexts: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -41,7 +46,7 @@ class LLMResponse:
     """保存 Agent 继续循环或结束回答需要的统一响应数据。
 
     Attributes:
-        completion_text: Final response text, which may be empty for tool calls.
+        completion_text: 最终回复文本；模型请求调用工具时可能为空。
         tool_calls: 本轮所有工具请求，空列表表示没有待执行工具。
         reasoning_content: 续传所需的协议字段，不用于终端展示；None 表示省略字段，空串表示保留空字段。
     """

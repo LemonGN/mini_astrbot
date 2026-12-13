@@ -26,6 +26,10 @@ FIRST_COMPLETED 表示至少一个任务结束就满足等待条件。
 Task 任务对象： .done()返回是否结束T/F
 任务对象中的异常会被封存， 使用.result()可以在发生异常时抛出异常， 如果没有异常则是 return 的值。
 
+回调 vs 钩子 ：
+回调（callback） （例如给按钮元素添加on_click(func)回调）强调"你把一个函数传给我，我在需要时调用你"。它是一种参数传递机制，方向是"调用方 → 被调用方"，通常是一对一的、由调用者显式传入的。
+钩子（hook） 强调"我在框架的某个固定位置留了一个挂载点，谁想挂谁挂"。它是一种扩展点/事件点，方向是"框架定义位置，多方挂载"，通常是一对多、可动态注册/注销的。
+
 
 """
 
@@ -42,6 +46,7 @@ from .platform.astr_message_event import AstrMessageEvent
 from .platform.manager import PlatformManager
 from .provider.manager import ProviderManager
 from .star.context import Context
+from .star.star_handler import EventType
 from .star.star_manager import PluginManager
 
 logger = logging.getLogger(__name__)
@@ -58,7 +63,7 @@ class AstrBotCoreLifecycle:
         plugin_manager: 插件实例、命令与处理器元数据的管理器。
         scheduler: 已初始化的四阶段流水线。
         event_bus: 消费队列并创建事件执行任务的总线。
-        platform_manager: Manager for the selected terminal or web input adapter.
+        platform_manager: 管理当前选定的终端或网页输入适配器。
         _tasks: 【第二阶段新增】受本对象监管的平台与总线任务。
         _stopped: 【第二阶段新增】避免重复执行全局清理的标志。
     """
@@ -90,19 +95,28 @@ class AstrBotCoreLifecycle:
         await self.plugin_manager.reload()
         # runner 和 context 是本方法的局部变量，最终经 scheduler.ctx 保持可达。
         # Runner 引用 ProviderManager 已创建的同一个 Provider，不再次初始化模型客户端。
-        runner = ToolLoopAgentRunner(self.provider_manager.get_provider())
+        # 【第三次调整】将插件工具注册表接入原有 Agent 工具循环，复用同一个 Provider。
+        runner = ToolLoopAgentRunner(
+            self.provider_manager.get_provider(),
+            plugin_tools=self.plugin_manager.llm_tools,
+        )
         context = PipelineContext(
             config, self.plugin_manager, self.conversation_manager, runner
         )
         self.scheduler = PipelineScheduler(context)
         # 先完成阶段注册、实例化和 initialize，再允许事件进入流水线。
         await self.scheduler.initialize()
-        # 总线拿到队列与处理器，平台只拿到队列；这样平台无须了解插件、Agent 或模型实现。
+        # 总线使用队列与调度器；平台仍通过队列提交消息，额外读取插件声明只用于网页目录。
         self.event_bus = EventBus(self.event_queue, self.scheduler)
 
         # 先把里边系统运行起来， 再打开入口，让消息进来
-        self.platform_manager = PlatformManager(self.event_queue, config)
+        # 【第三次调整（用于优化 webui）】向平台管理器传入插件管理器，用于构建 WebUI 的实际注册目录。
+        self.platform_manager = PlatformManager(
+            self.event_queue, config, plugin_manager=self.plugin_manager
+        )
         await self.platform_manager.initialize()
+        # 【第三次调整】所有组件初始化完成后，新增一次框架加载完成钩子的分发。
+        await self.plugin_manager.call_event(EventType.OnAstrBotLoadedEvent)
 
     async def start(self, demo: bool = False) -> None:
         """【第二阶段调整】共同监管平台任务和总线任务，让异常能够传回入口。

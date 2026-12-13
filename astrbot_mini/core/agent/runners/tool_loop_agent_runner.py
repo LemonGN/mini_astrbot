@@ -12,7 +12,7 @@ from typing import Any
 from ...provider.entities import LLMResponse
 from ...provider.provider import Provider
 from ...tools.calculate import CALCULATE_TOOL
-from ..tool import FunctionTool
+from ..tool import FunctionTool, current_event
 
 logger = logging.getLogger(__name__)
 
@@ -21,13 +21,17 @@ class ToolLoopAgentRunner:
     """驱动有限次数的模型请求，并按模型返回的工具名称调用已注册实现。"""
 
     def __init__(
-        self, provider: Provider, tools: list[FunctionTool] | None = None
+        self,
+        provider: Provider,
+        tools: list[FunctionTool] | None = None,
+        plugin_tools: list[FunctionTool] | None = None,
     ) -> None:
         """注入 Provider 与工具集合，避免执行器依赖具体模型或工具业务。
 
         Args:
             provider: 实现统一 text_chat 接口的模型服务。
             tools: 【第二阶段新增参数】None 使用默认计算工具，空列表表示禁用工具。
+            plugin_tools: 由插件管理器持有并维护的工具注册表。
 
         Raises:
             ValueError: 不同工具声明了相同的名称。
@@ -35,6 +39,8 @@ class ToolLoopAgentRunner:
         self.provider = provider
         # 【第二阶段新增】工具注册表按名称索引，可注入新工具，Runner 无须知道每个工具的具体业务。
         self.tools: dict[str, FunctionTool] = {}
+        # 【第三次调整】构造函数新增 plugin_tools 参数，引用插件管理器的工具列表。
+        self.plugin_tools = plugin_tools if plugin_tools is not None else []
         # None 表示使用默认计算工具；显式传 [] 表示禁用工具。不能用 tools or 默认值混淆这两种情况。
         # 注意： 下面这一行的写法, 使用了三元表达式， 并且， 这个括号可以去掉。
         for tool in tools if tools is not None else [CALCULATE_TOOL]:  # 注册工具
@@ -52,8 +58,8 @@ class ToolLoopAgentRunner:
             max_steps: 最多请求模型的次数，包含整理工具结果生成最终回答的那次请求。
 
         Returns:
-            Final model response, or a response explaining the step limit.
-            Both are appended to messages before being returned.
+            模型最终响应，或说明已达到调用步数上限的响应。
+            这两种响应都会先追加到 messages，再返回给调用方。
 
         Raises:
             ValueError: max_steps 小于一。
@@ -61,6 +67,13 @@ class ToolLoopAgentRunner:
         """
         if max_steps < 1:
             raise ValueError("max_steps must be at least one.")
+        # 每轮请求单独复制工具索引，不在共享 Runner 上保存单条消息的数据。
+        # 【第三次调整】每轮将原有工具和插件工具合并为局部索引，不保存当前消息到共享 Runner。
+        tools = dict(self.tools)
+        for tool in self.plugin_tools:
+            if tool.name in tools:
+                raise ValueError(f"Duplicate tool: {tool.name}")
+            tools[tool.name] = tool
         # step 统计模型请求次数，不统计工具次数；一轮响应里多个工具执行完才进入下一步。
         for step in range(1, max_steps + 1):
             logger.info(
@@ -68,7 +81,7 @@ class ToolLoopAgentRunner:
             )
             # Provider 只请求一次模型并归一化响应；是否继续循环和执行工具由 Runner 决定。
             response = await self.provider.text_chat(
-                messages, tools=list(self.tools.values())
+                messages, tools=list(tools.values())
             )
             # assistant 表示 大模型的回应
             assistant: dict[str, Any] = {
@@ -104,13 +117,22 @@ class ToolLoopAgentRunner:
             ):  # toll_calls是ToolCall 对象的list，每个对象有 name argument id 三个字段
                 logger.info("[tool] Requested %s", call.name)
                 # 【第二阶段调整】按模型返回的名称查注册表，不再根据 calculate 名称在这里写计算分支。
-                tool = self.tools.get(call.name)
+                tool = tools.get(call.name)
                 if tool is None:
                     result = "错误：未知工具。"
                 else:
                     try:
                         # 【第二阶段新增通用执行】** 把参数字典展开为关键字参数，工具函数决定如何校验和处理。
-                        result = await tool.handler(**call.arguments)
+                        # 【第三次调整】调用插件工具时注入事件；普通工具继续只接收模型提供的参数。
+                        if tool.takes_event:
+                            event = current_event.get()
+                            if event is None:
+                                raise RuntimeError(
+                                    "Plugin tools require an active message event."
+                                )
+                            result = await tool.handler(event, **call.arguments)
+                        else:
+                            result = await tool.handler(**call.arguments)
                         if not isinstance(result, str):
                             raise TypeError("Tool handlers must return text.")
                     # 参数不匹配、工具自身异常转成 tool 反馈，模型可继续解释；取消异常不在这里被吞掉。

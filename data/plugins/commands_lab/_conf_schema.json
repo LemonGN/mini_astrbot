@@ -1,0 +1,7 @@
+{
+  "greeting": {
+    "description": "Greeting text used by /lab greet",
+    "type": "string",
+    "default": "你好"
+  }
+}

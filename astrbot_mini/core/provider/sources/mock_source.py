@@ -43,6 +43,19 @@ class MockProvider(Provider):
         # 只从 user 消息里取“前一条用户输入”，排除 assistant 回复与工具反馈。
         user_messages = [item["content"] for item in messages if item["role"] == "user"]
         text = user_messages[-1] if user_messages else ""
+        # 通过固定规则演示插件工具调用；Mock 并不具备
+        # 理解任意自然语言工具请求的能力。
+        # 【第三次调整】新增固定规则的插件工具演示，让 /tool_demo 可以离线重复验证。
+        if text.startswith("tool greet_user ") and "greet_user" in tool_names:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "greet_user",
+                        {"name": text.removeprefix("tool greet_user ")},
+                        id=f"call_greet_{len(messages)}",
+                    )
+                ]
+            )
         for prefix in ("calc ", "计算 "):
             if text.startswith(prefix) and "calculate" in tool_names:
                 # 这里只模拟模型提出工具请求，不在 Provider 中真正调用本地 calculate。
@@ -50,8 +63,8 @@ class MockProvider(Provider):
                     tool_calls=[
                         ToolCall(
                             "calculate",
-                            # The first line is the expression; later lines may
-                            # contain instructions about the final answer format.
+                            # 第一行是计算表达式；后续行可以
+                            # 包含对最终答案格式的要求。
                             {"expression": text[len(prefix) :].partition("\n")[0]},
                             # 构造可重复的调用 ID，工具结果会通过相同的 tool_call_id 关联回来。
                             id=f"call_mock_{len(messages)}",

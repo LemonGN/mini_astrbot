@@ -1,0 +1,5 @@
+# 【第三次调整】新增学习插件元数据，由插件管理器在加载时读取。
+name: events_lab
+author: Mini AstrBot
+desc: 学习组合过滤、优先级、事件扩展数据和停止传播
+version: 1.0.0

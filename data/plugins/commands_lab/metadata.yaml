@@ -1,0 +1,5 @@
+# 【第三次调整】新增学习插件元数据，由插件管理器在加载时读取。
+name: commands_lab
+author: Mini AstrBot
+desc: 学习类型化命令、别名、指令组、权限和配置保存
+version: 1.0.0

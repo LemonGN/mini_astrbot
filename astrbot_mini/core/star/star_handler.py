@@ -19,10 +19,15 @@ if TYPE_CHECKING:
 
 
 class EventType(Enum):
-    """Group plugin handlers by the framework event they receive."""
+    """按照处理器（handler）接收的框架事件划分调用时机。"""
 
-    AdapterMessageEvent = auto()
+    AdapterMessageEvent = auto()  # auto() 用于枚举类型自动赋值，避免手写 =1 =2 =3
     OnLLMResponseEvent = auto()
+    # 【第三次调整】新增请求前、装饰、发送后和加载完成时机；上面的模型响应时机原本已有。
+    OnLLMRequestEvent = auto()
+    OnDecoratingResultEvent = auto()
+    OnAfterMessageSentEvent = auto()
+    OnAstrBotLoadedEvent = auto()
 
 
 @dataclass
@@ -30,10 +35,10 @@ class StarHandlerMetadata:
     """【第二阶段新增】描述一个处理器及其运行条件，不自行执行消息。
 
     Attributes:
-        handler: Bound command method or model response hook.
+        handler: 绑定到插件实例的命令方法或模型钩子。
         event_filters: 激活该方法时必须全部通过的过滤器列表。
         handler_name: 日志使用的方法名，与命令名不一定相同。
-        event_type: Framework event that determines when the handler is called.
+        event_type: 决定处理器何时被调用的框架事件类型。
     """
 
     # 从实例上取出的绑定方法内部持有 __self__，因此元数据间接引用具体插件；无需再传 self。
@@ -45,6 +50,8 @@ class StarHandlerMetadata:
     event_filters: list[HandlerFilter] = field(default_factory=list)
     handler_name: str = ""
     event_type: EventType = EventType.AdapterMessageEvent
+    # 【第三次调整】处理器元数据新增附加配置，用于保存 priority 等声明信息。
+    extras_configs: dict = field(default_factory=dict)
 
     @property
     def handler_full_name(self) -> str:

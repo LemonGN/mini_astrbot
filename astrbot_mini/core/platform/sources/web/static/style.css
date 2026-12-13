@@ -1,3 +1,4 @@
+/* 【第三次调整】同步插件学习 WebUI 样式，保留原有会话和时间线布局。 */
 :root {
   color-scheme: light;
   --background: #f6f7f9;
@@ -14,10 +15,10 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
-button, textarea { font: inherit; }
+button, textarea, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .5; cursor: not-allowed; }
-button:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid #91a6fb; outline-offset: 3px; }
+button:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px solid #91a6fb; outline-offset: 3px; }
 code { font-family: Consolas, monospace; font-size: .92em; }
 .page { max-width: 1320px; padding: 0 48px; margin: 0 auto; }
 .topbar { height: 88px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }
@@ -25,6 +26,11 @@ code { font-family: Consolas, monospace; font-size: .92em; }
 .brand-icon { color: white; background: var(--blue); border-radius: 12px; font-size: 27px; height: 39px; width: 39px; display: grid; place-items: center; }
 .brand-divider { color: #c8cfda; margin: 0 12px; font-weight: 400; }
 .brand-subtitle { color: var(--muted); font-size: 13px; font-weight: 400; }
+/* 【第三次调整】新增页内导航样式。 */
+.section-nav { display: flex; gap: 22px; font-size: 12px; }
+.section-nav a { color: var(--muted); text-decoration: none; }
+.section-nav a:hover { color: var(--blue); }
+section { scroll-margin-top: 20px; }
 .connection { border: 1px solid var(--line); border-radius: 20px; padding: 7px 12px; background: var(--surface); color: var(--muted); font-size: 12px; }
 .connection::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: #a0aec0; vertical-align: middle; }
 .connection.online { color: var(--green); }
@@ -54,6 +60,55 @@ h2 { font-size: 16px; font-weight: 650; margin: 0; }
 .quiet { background: transparent; color: var(--muted); padding-right: 0; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 29px 0 16px; }
 .section-heading p { color: var(--muted); margin: 8px 0 0; font-size: 12px; line-height: 1.6; }
+/* 【第三次调整】新增实验卡片、目标会话选择和机制说明样式。 */
+.learning-section .section-heading { margin-top: 0; }
+.section-tag { display: inline-block; margin-left: 8px; padding: 4px 7px; border-radius: 5px; color: var(--blue); background: #eaf0ff; font-size: 10px; font-weight: 500; vertical-align: middle; }
+.session-picker { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.session-picker select { border: 1px solid var(--line); border-radius: 7px; padding: 8px 28px 8px 10px; background: var(--surface); color: var(--ink); }
+.lesson-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.lesson { display: flex; flex-direction: column; min-width: 0; padding: 19px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.lesson-heading { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.lesson-label { color: var(--blue); font-size: 10px; font-weight: 650; letter-spacing: .4px; }
+.lesson-mode { color: var(--muted); font-size: 9px; background: #f2f5f9; padding: 3px 6px; border-radius: 4px; }
+.lesson h3 { font-size: 15px; margin: 15px 0 10px; }
+.lesson-description { color: #65748a; font-size: 12px; line-height: 1.85; min-height: 66px; margin: 0 0 13px; }
+.lesson-commands { padding: 10px; background: #f4f6fc; border-radius: 7px; min-height: 67px; }
+.lesson-commands code { display: block; font-size: 10px; line-height: 1.9; color: #405aa8; overflow-wrap: anywhere; }
+.lesson-expected { flex: 1; font-size: 11px; line-height: 1.85; color: #718096; margin: 13px 0; }
+.lesson-source { color: #8994a5; font-size: 9px; line-height: 1.7; overflow-wrap: anywhere; }
+.lesson-actions { display: flex; gap: 7px; margin-top: 15px; }
+.lesson-actions .button { flex: 1; padding: 9px 7px; font-size: 11px; }
+.learning-status { color: var(--muted); font-size: 11px; line-height: 1.8; min-height: 20px; }
+.mechanism { border: 1px solid var(--line); border-radius: 9px; background: white; margin: 15px 0 24px; }
+.mechanism summary { cursor: pointer; padding: 13px 17px; font-size: 12px; }
+.mechanism summary span { color: var(--muted); margin-left: 10px; font-size: 10px; }
+.flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 13px; list-style: none; padding: 0 17px; }
+.flow li { padding: 12px 9px; background: #f5f7fc; border-radius: 7px; }
+.flow strong, .flow span { display: block; font-size: 11px; }
+.flow span { color: var(--muted); margin-top: 7px; font-size: 10px; line-height: 1.7; }
+.mechanism > p { padding: 0 17px 7px; color: var(--muted); font-size: 11px; line-height: 1.8; }
+/* 【第三次调整】新增浏览器身份和实际插件目录样式。 */
+.identity { color: #65748a; font-size: 11px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; }
+.plugin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; }
+.plugin { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); min-width: 0; }
+.plugin-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px; cursor: pointer; list-style: none; }
+.plugin-heading::after { content: "+"; color: var(--muted); font-size: 18px; }
+.plugin[open] .plugin-heading::after { content: "−"; }
+.plugin-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+.plugin-name small { margin-left: 8px; color: #8b97a9; font-size: 10px; font-weight: 400; }
+.plugin-counts { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.plugin-content { padding: 0 17px 15px; }
+.plugin-description, .plugin-config { font-size: 11px; color: #65748a; line-height: 1.8; margin: 0 0 12px; }
+.plugin-config { color: var(--green); }
+.catalog-command { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; padding: 12px 0; border-top: 1px solid #edf0f5; }
+.command-usage { grid-column: 1; color: #405aa8; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
+.command-aliases, .command-filters { grid-column: 1; color: #8994a5; font-size: 10px; line-height: 1.8; overflow-wrap: anywhere; }
+.catalog-command .button { grid-column: 2; grid-row: 1 / 4; align-self: center; font-size: 10px; }
+.catalog-listener, .catalog-hooks, .catalog-tool { font-size: 11px; line-height: 1.9; color: #65748a; overflow-wrap: anywhere; }
+.catalog-hooks { padding-left: 18px; }
+.catalog-tool { border-top: 1px solid var(--line); padding-top: 12px; }
+.catalog-tool strong { color: var(--green); }
+.catalog-tool p { margin-bottom: 0; }
 .session-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .session { background: var(--surface); border: 1px solid var(--line); border-radius: 13px; overflow: hidden; min-width: 0; }
 .session-header { display: flex; align-items: center; gap: 11px; padding: 17px 20px; border-bottom: 1px solid #edf0f5; }
@@ -95,6 +150,7 @@ textarea::placeholder { color: #a0aabc; }
 .empty-timeline { text-align: center; color: #97a1b2; padding: 22px; font-size: 12px; }
 .page-error { color: #a33d3d; background: #fff1f1; border-radius: 8px; padding: 12px 16px; }
 footer { display: flex; justify-content: space-between; gap: 15px; padding: 26px 0; color: #9aa4b4; font-size: 10px; }
+/* 【第三次调整】在原有响应式规则中增加实验卡片、导航和目录的平板与手机适配。 */
 @media (max-width: 850px) {
   .page { padding: 0 24px; }
   .intro { align-items: flex-start; }
@@ -102,11 +158,18 @@ footer { display: flex; justify-content: space-between; gap: 15px; padding: 26px
   .stats strong { font-size: 25px; }
   .experiment { flex-wrap: wrap; }
   .experiment .button { margin-left: 59px; }
+  .section-nav { gap: 12px; }
+  .brand-subtitle, .brand-divider { display: none; }
+  .lesson-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plugin-counts { display: none; }
 }
 @media (max-width: 620px) {
   .page { padding: 0 16px; }
   .topbar { height: 73px; }
   .brand-subtitle, .brand-divider { display: none; }
+  .topbar { flex-wrap: wrap; height: auto; min-height: 87px; padding: 16px 0; gap: 16px; }
+  .section-nav { order: 3; width: 100%; justify-content: space-between; }
+  .connection { font-size: 10px; }
   .intro { flex-direction: column; padding: 28px 0; }
   .stats { width: 100%; justify-content: space-between; }
   .stats div { flex: 1; }
@@ -114,6 +177,14 @@ footer { display: flex; justify-content: space-between; gap: 15px; padding: 26px
   .experiment-icon { display: none; }
   .experiment .button { margin-left: 0; }
   .session-grid { grid-template-columns: minmax(0, 1fr); }
+  .lesson-grid, .plugin-grid { grid-template-columns: minmax(0, 1fr); }
+  .lesson-description { min-height: 0; }
+  .lesson-commands { min-height: 0; }
+  .learning-section .section-heading, .plugins-section .section-heading { align-items: flex-start; flex-wrap: wrap; }
+  .learning-section .section-heading p, .plugins-section .section-heading p { max-width: none; }
+  .flow { grid-template-columns: minmax(0, 1fr); }
+  .flow li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .flow span { margin-top: 0; }
   .section-heading p { max-width: 245px; }
   .timeline th, .timeline td { padding: 10px; }
   footer { flex-direction: column; gap: 8px; }

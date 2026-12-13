@@ -16,4 +16,25 @@ class MessageEventResult:
         text: 回复正文，进入发送阶段前可能已添加机器人名称前缀。
     """
 
-    text: str
+    # 【第三次调整】原有文本结果支持默认空正文，并新增下方链式追加和正文读取接口。
+    text: str = ""
+
+    def message(self, text: str) -> "MessageEventResult":  # 链式调用的追加内容函数
+        """通过与 AstrBot 一致的链式接口追加文本。
+
+        Args:
+            text: 要追加到结果中的纯文本。
+
+        Returns:
+            当前结果对象，便于继续链式调用。
+        """
+        self.text = f"{self.text} {text}" if self.text else text
+        return self
+
+    def get_plain_text(self) -> str:
+        """读取当前结果中的纯文本内容。
+
+        Returns:
+            结果当前保存的纯文本内容。
+        """
+        return self.text

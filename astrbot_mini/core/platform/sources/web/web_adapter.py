@@ -1,14 +1,15 @@
-"""Bridge Flask HTTP requests to the application's persistent asyncio loop."""
+"""将 Flask 的 HTTP 请求交给应用长期运行的 asyncio 事件循环。"""
 
 import asyncio
+import inspect
 import logging
 import re
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Any
+from typing import TYPE_CHECKING, Any, get_type_hints
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, render_template, request
 from werkzeug.serving import make_server
 
 from ...astr_message_event import AstrMessageEvent
@@ -16,24 +17,34 @@ from ...astrbot_message import AstrBotMessage
 from ...platform import Platform
 from .web_event import WebMessageEvent
 
+if TYPE_CHECKING:
+    from ....config import AstrBotConfig
+    from ....star.star_manager import PluginManager
+
 logger = logging.getLogger(__name__)
 
 
 class WebAdapter(Platform):
-    """Serve the simulator with Flask while EventBus handles all messages.
+    """通过 Flask 提供学习页面，由 EventBus 统一处理全部消息。
 
-    HTTP handlers run in Werkzeug threads. They must never directly modify an
-    asyncio queue or start a separate event loop for message processing.
+    HTTP 处理函数运行在 Werkzeug 线程中，不得直接修改
+    asyncio 队列，也不能为消息处理另起一个事件循环。
     """
 
     def __init__(
-        self, event_queue: asyncio.Queue[AstrMessageEvent | None], port: int = 6190
+        self,
+        event_queue: asyncio.Queue[AstrMessageEvent | None],
+        port: int = 6190,
+        plugin_manager: "PluginManager | None" = None,
+        config: "AstrBotConfig | None" = None,
     ) -> None:
-        """Create routes and buffers without starting HTTP or pipeline tasks.
+        """创建路由、缓存和学习目录，此时不启动 HTTP 或流水线任务。
 
         Args:
-            event_queue: Shared queue consumed by the application's EventBus.
-            port: Loopback port; zero lets the OS select a port in tests.
+            event_queue: 由应用 EventBus 消费的共享消息队列。
+            port: 本地端口；测试中设为零可让操作系统分配端口。
+            plugin_manager: 提供当前已加载的插件、命令、钩子和工具声明。
+            config: 用于显示当前模型和浏览器模拟身份的运行配置。
         """
         super().__init__(event_queue)
         self.port = port
@@ -44,26 +55,113 @@ class WebAdapter(Platform):
         self._updates: dict[str, list[dict[str, Any]]] = {}
         self._update_lock = Lock()
         self._completion_tasks: set[asyncio.Task[None]] = set()
+        # 【第三次调整】浏览器身份统一为成员字段，增加不含配置值和密钥的学习目录快照。
+        self.sender_id = "browser-learner"
+        self.catalog = {
+            "provider": config.provider_name if config else "unknown",
+            "sender_id": self.sender_id,
+            "is_admin": bool(config and self.sender_id in config.admins_id),
+            "plugins": [],
+        }
+        # 【第三次调整】提取真实注册的命令参数、别名、过滤器、优先级、监听器、钩子和工具。
+        if plugin_manager is not None:
+            # 在启动阶段生成只读快照，Flask 线程不直接遍历运行中的注册表。
+            # 不向页面传递插件配置值，避免把配置中的密钥等内容暴露到浏览器。
+            from ....star.filter import CommandFilter
+            from ....star.star_handler import EventType
+
+            for plugin in plugin_manager.plugins:
+                metadata = plugin.plugin_metadata
+                item = {
+                    "name": metadata.get("name", type(plugin).__name__),
+                    "desc": metadata.get("desc", ""),
+                    "version": metadata.get("version", ""),
+                    "configurable": getattr(plugin, "config", None) is not None,
+                    "commands": [],
+                    "listeners": [],
+                    "hooks": [],
+                    "tools": [],
+                }
+                for handler in plugin_manager.star_handlers:
+                    if getattr(handler.handler, "__self__", None) is not plugin:
+                        continue
+                    if handler.event_type is not EventType.AdapterMessageEvent:
+                        item["hooks"].append(handler.event_type.name)
+                        continue
+                    declaration = {
+                        "handler": handler.handler_name,
+                        "filters": [
+                            type(condition).__name__
+                            for condition in handler.event_filters
+                        ],
+                        "priority": handler.extras_configs.get("priority", 0),
+                    }
+                    commands = [
+                        condition
+                        for condition in handler.event_filters
+                        if isinstance(condition, CommandFilter)
+                    ]
+                    if not commands:
+                        item["listeners"].append(declaration)
+                        continue
+                    parameters = []
+                    hints = get_type_hints(handler.handler)
+                    for parameter in list(
+                        inspect.signature(handler.handler).parameters.values()
+                    )[1:]:
+                        annotation = hints.get(parameter.name, str)
+                        label = f"{parameter.name}: {getattr(annotation, '__name__', str(annotation))}"
+                        parameters.append(
+                            f"<{label}>"
+                            if parameter.default is inspect.Parameter.empty
+                            else f"[{label} = {parameter.default}]"
+                        )
+                    for condition in commands:
+                        names = [
+                            "/" + name
+                            for name in condition.get_complete_command_names()
+                        ]
+                        item["commands"].append(
+                            {
+                                **declaration,
+                                "names": names,
+                                "usage": " ".join([names[0], *parameters]),
+                            }
+                        )
+                item["tools"] = [
+                    {"name": tool.name, "description": tool.description}
+                    for tool in plugin_manager.llm_tools
+                    if getattr(tool.handler, "__self__", None) is plugin
+                ]
+                self.catalog["plugins"].append(item)
         static_path = Path(__file__).resolve().parent / "static"
-        self.app = Flask(__name__, static_folder=str(static_path))
+        # 【第三次调整】在原有静态资源服务之外启用模板目录，主页可嵌入注册信息。
+        self.app = Flask(
+            __name__, static_folder=str(static_path), template_folder=str(static_path)
+        )
         self.app.config["MAX_CONTENT_LENGTH"] = 32768
         self.app.add_url_rule("/", view_func=self.index)
         self.app.add_url_rule("/api/messages", view_func=self.receive, methods=["POST"])
         self.app.add_url_rule("/api/updates", view_func=self.updates)
 
     def index(self) -> Response:
-        """Serve the simulator page.
+        """渲染包含当前插件注册快照的学习页面。
 
         Returns:
-            The local HTML page from Flask's static directory.
+            包含只读学习目录、禁用页面缓存的 HTML 响应。
         """
-        return self.app.send_static_file("index.html")
+        # 【第三次调整】主页安全嵌入 JSON 快照并禁用页面缓存，现有消息 API 协议不变。
+        response = self.app.make_response(
+            render_template("index.html", catalog=self.catalog)
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def receive(self) -> tuple[Response, int]:
-        """Validate an HTTP message and submit it to the existing event loop.
+        """校验 HTTP 消息，再提交给应用已有的事件循环。
 
         Returns:
-            Acceptance metadata or a validation/service error with HTTP status.
+            入队确认，或带 HTTP 状态码的输入校验和服务错误。
         """
         origin = request.headers.get("Origin")
         if origin and origin != request.host_url.rstrip("/"):
@@ -86,7 +184,7 @@ class WebAdapter(Platform):
             ), 400
         if self._loop is None or self._closing:
             return jsonify(error="The web adapter is stopping."), 503
-        # Flask waits only for enqueueing, never for the model or plugin to finish.
+        # Flask 只等待消息完成入队，不等待模型或插件执行结束。
         future = asyncio.run_coroutine_threadsafe(
             self.submit(
                 payload["client_id"], payload["request_id"], payload["session_id"], text
@@ -109,10 +207,10 @@ class WebAdapter(Platform):
         ), 202
 
     def updates(self) -> tuple[Response, int]:
-        """Return this browser's updates after its last acknowledged cursor.
+        """读取当前浏览器在上次游标之后的新通知。
 
         Returns:
-            Ordered updates and a new cursor, or an invalid-cursor error.
+            按顺序排列的通知及新游标，或游标无效时的错误。
         """
         client_id = request.args.get("client_id", "")
         if not re.fullmatch(r"[\w-]{1,80}", client_id):
@@ -132,17 +230,17 @@ class WebAdapter(Platform):
     async def submit(
         self, client_id: str, request_id: str, session_id: str, text: str
     ) -> None:
-        """Normalize and enqueue a message on the application's event loop.
+        """在应用事件循环中标准化消息并提交到队列。
 
         Args:
-            client_id: Browser identifier used only for update delivery.
-            request_id: Globally unique identifier for this message.
-            session_id: Session key shared by history storage and bus locks.
-            text: Original message text, including command arguments.
+            client_id: 浏览器标识，仅用于确定通知接收方。
+            request_id: 用于区分当前这条消息的全局唯一标识。
+            session_id: 会话历史和事件总线锁共同使用的会话标识。
+            text: 原始消息文本，包含命令参数。
 
         Raises:
-            ValueError: The request identifier has already been submitted.
-            RuntimeError: Application shutdown has begun.
+            ValueError: 消息请求标识已被提交过。
+            RuntimeError: 应用已开始关闭。
         """
         if self._closing:
             raise RuntimeError("The web adapter is stopping.")
@@ -151,36 +249,37 @@ class WebAdapter(Platform):
         self._request_ids.add(request_id)
         with self._update_lock:
             stream = self._updates.setdefault(client_id, [])
+        # 【第三次调整】事件构造复用 sender_id，使目录显示的身份与实际消息身份一致。
         event = WebMessageEvent(
-            AstrBotMessage(text, "browser-learner", session_id),
+            AstrBotMessage(text, self.sender_id, session_id),
             request_id=request_id,
             updates=stream,
             update_lock=self._update_lock,
         )
         event.publish("queued")
         self.commit_event(event)
-        # These tasks only observe completion; pipeline tasks belong to EventBus.
+        # 这些任务只监听完成通知；真正执行流水线的任务由 EventBus 管理。
         task = asyncio.create_task(self.notify_completion(event))
         self._completion_tasks.add(task)
         task.add_done_callback(self._completion_tasks.discard)
 
     async def notify_completion(self, event: WebMessageEvent) -> None:
-        """Wait independently so the HTTP request can return immediately.
+        """独立等待消息结束，让 HTTP 请求可以在入队后立即返回。
 
         Args:
-            event: Event whose completed flag is controlled by EventBus.
+            event: 完成标记由 EventBus 控制的消息事件。
         """
         await event.completed.wait()
         event.publish("completed")
 
     async def run(self, demo: bool = False) -> None:
-        """Run Flask in a managed thread until application cancellation.
+        """通过受管理的线程运行 Flask，直到应用任务被取消。
 
         Args:
-            demo: Unsupported here; use the experiment button in the browser.
+            demo: 网页模式不支持此参数，请使用页面中的实验按钮。
 
         Raises:
-            RuntimeError: Demo mode is requested or the HTTP server cannot start.
+            RuntimeError: 请求了终端演示模式，或 HTTP 服务无法启动。
         """
         if demo:
             raise RuntimeError(

@@ -7,9 +7,11 @@
 import logging
 
 from ...platform.astr_message_event import AstrMessageEvent
+from ...star.star_handler import EventType
 from ..stage import Stage, register_stage
 
 logger = logging.getLogger(__name__)
+
 
 @register_stage
 class ResultDecorateStage(Stage[None]):
@@ -21,7 +23,12 @@ class ResultDecorateStage(Stage[None]):
         Args:
             event: 可能包含待发送结果的事件。
         """
-        logger.debug("[resultDecorateStage_check] Received event:\n%s", event) 
+        logger.debug("[resultDecorateStage_check] Received event:\n%s", event)
         # 插件允许不准备回复，因此结果可能为空。多次 yield 的结果会被子阶段逐次清理，各装饰一次。
         if event.result is not None:
+            # 【第三次调整】新增发送前结果装饰钩子；停止事件后不再添加前缀或发送。
+            await self.ctx.plugin_manager.call_event(
+                EventType.OnDecoratingResultEvent, event
+            )
+        if event.result is not None and not event.is_stopped():
             event.result.text = f"[{self.ctx.config.bot_name}] {event.result.text}"

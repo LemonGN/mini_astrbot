@@ -83,7 +83,7 @@ class EventBus:
         if task.cancelled():  # 调用 .cancel() 方法或者任务超时，会导致这里是True
             event.error = "Message processing was cancelled."
         # completed 只表示处理已经结束，成功、失败、取消都应唤醒等待它的终端。
-        event.completed.set()   # 告诉platform可以输入下一句话了， 这是个 asyncio.Event 
+        event.completed.set()  # 告诉platform可以输入下一句话了， 这是个 asyncio.Event
         # 这里归还一条普通事件的队列未完成计数；与唤醒终端的 completed 是两套独立机制。
         self.event_queue.task_done()  # 配合.join()使用， await queue.join() 就是在等待“未完成数量变成零”。如果少调用一次 task_done()，计数就无法归零，`join()` 会一直等待
 
@@ -108,14 +108,14 @@ class EventBus:
                 )
                 # 知识点  setdefault  的用法，
                 # 【第二阶段调整】不在分发循环里 await 单条流水线；创建任务后继续接收消息，才有跨会话并发。
-                task = asyncio.create_task(self._execute(event, lock))  
+                task = asyncio.create_task(self._execute(event, lock))
                 # 注意， 这个任务是_execute(event, lock)， 内容是等到拿到钥匙了再去 sheduler.process 这个事件
                 # 持有任务强引用直到完成，避免只创建任务却丢失管理它的入口。
                 self._pending_tasks[task] = event
                 # 回调在任务结束后由事件循环调用一次，负责移除引用、通知完成和归还计数。
                 # 这里不用 await， 而是绑定回调， dispatch函数继续下轮循环，准备“接客”
                 # 调度器处理完了这个事件就会回来， 调用回调函数
-                task.add_done_callback(self._on_task_done)  # 注册回调 
+                task.add_done_callback(self._on_task_done)  # 注册回调
         finally:
             # 输入正常结束就等待在途任务；总线因异常或取消退出时则先取消它们。
             if not input_ended:

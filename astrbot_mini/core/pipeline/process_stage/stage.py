@@ -48,7 +48,16 @@ class ProcessStage(Stage[None]):
             不携带数据的控制信号，通知调度器执行装饰与发送；回复数据位于 event.result。
         """
         logger.debug("[processStage_check] Received event:\n%s", event)
-        # 路径一：命令已经匹配到插件，交给插件子阶段；不能在这里再按普通文本重复请求模型。
+        # 【第三次调整】新增过滤错误回复分支，发送完成后停止本条事件继续传播。
+        if error := event.get_extra("filter_error"):
+            event.set_result(event.plain_result(error))
+            try:
+                yield
+            finally:
+                event.clear_result()
+                event.stop_event()
+            return
+        # 路径一：先执行已匹配的插件处理器，是否继续默认聊天由下方的处理状态决定。
         if event.get_extra("activated_handlers"):
             # aclosing 能够确保异步生成器在 break 的时候也能使用 finally 正常关闭
             # 下面这两行是标准写法， output 是个异步上下文管理器， 对它for循环就对了
@@ -58,7 +67,11 @@ class ProcessStage(Stage[None]):
                     if isinstance(response, ProviderRequest):
                         event.set_extra("provider_request", response)
                         async with aclosing(  # 使用 aclosing来使用异步生成器
-                            self.agent_sub_stage.process(event)
+                            self.agent_sub_stage.process(
+                                event
+                            )  # 如果产生了模型调用， 在这里处理
+                            # 好处是， 让 # 路径一 这块代码就解决了AdapterMessageEvent时机的所有handler
+                            # 更模块化了，边界清晰
                         ) as agent:
                             # Agent 子阶段已把回复放入 event.result；本层再 yield，把控制权交到调度器的装饰与发送阶段。
                             async for _ in agent:
@@ -67,7 +80,9 @@ class ProcessStage(Stage[None]):
                             return
                     else:
                         yield
-            return
+            # 【第三次调整】如果插件没产生结果或者模型调用， 才继续往下走
+            if event.is_stopped() or event.get_extra("plugin_handled", False):
+                return
         # 路径二：没有匹配的斜杠命令就提示用法，不把未知命令加入模型历史。
         if event.message_str.startswith("/"):
             event.set_result(event.plain_result("未知命令，输入 /help 查看帮助。"))

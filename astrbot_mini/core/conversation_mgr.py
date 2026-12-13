@@ -3,19 +3,11 @@
 保存的不只是聊天文本，还包括 assistant 的工具请求、对应的 tool 结果和
 可能存在的 reasoning_content，保证下一次请求可以接续完整的对话协议。
 """
+# 【第三次调整】本轮仅整理中文说明；历史深拷贝与保存机制沿用原有实现。
 
 # 【第一阶段已有】历史的读、存都做深拷贝；【第二阶段调整】调用位置从 ProcessStage 迁入 AgentRequestSubStage。
 # 深拷贝保证本轮失败可以丢弃副本；并发读改写的顺序则由新增的 EventBus 会话锁保证。
-"""
-EventBus 会话锁: 使得 同一会话串行处理，不同会话并发处理。 （不是多核cpu那个并行）
-- 同一会话：后一条事件等待前一条完整处理结束，再取得锁开始处理。
-- 不同会话：各自使用自己的锁，可以交错推进。
-这里是并发，因为多个消息处理任务由同一个事件循环调度。
-
-
-显然一个会话的历史可以用 history: list[dict[str, Any]] 来表示
-所以 histories字典就是一个 dict[key <-> history]
-"""
+# EventBus 保证同一会话串行处理，同时允许不同会话的异步任务交错执行。
 from copy import deepcopy
 from typing import Any
 

@@ -1,2 +1,4 @@
 openai>=1.78.0,<3
 Flask>=3.0,<4
+# 【第三次调整】新增依赖，用于读取插件的 metadata.yaml 或 metadata.yml。
+PyYAML>=6.0,<7

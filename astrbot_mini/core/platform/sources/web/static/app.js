@@ -1,9 +1,17 @@
+// 【第三次调整】新增插件实验、注册目录和目标会话选择，保留原有收发与并发实验。
+import { lessons, filterLabels, hookLabels } from "./learning.js";
+
 const sessions = new Map();
 const requests = new Map();
 const clientId = crypto.randomUUID();
 const connection = document.querySelector("#connection");
 const experimentButton = document.querySelector("#experiment-button");
 const pageError = document.querySelector("#page-error");
+// 【第三次调整】读取服务端嵌入的注册快照，不在前端写死插件目录。
+const catalog = JSON.parse(document.querySelector("#learning-catalog").textContent);
+const learningSession = document.querySelector("#learning-session");
+const learningStatus = document.querySelector("#learning-status");
+let submittingScenario = false;
 let cursor = 0;
 let sequence = 0;
 let connected = false;
@@ -20,7 +28,11 @@ function refreshStats() {
   document.querySelector("#session-count").textContent = sessions.size;
   document.querySelector("#pending-count").textContent = active.length;
   document.querySelector("#completed-count").textContent = requests.size - active.length;
-  experimentButton.disabled = !connected || active.length > 0;
+  experimentButton.disabled = !connected || active.length > 0 || submittingScenario;
+  // 【第三次调整】提交实验期间或示例插件未加载时，统一禁用相应运行按钮。
+  document.querySelectorAll("[data-run-lesson]").forEach((button) => {
+    button.disabled = !connected || active.length > 0 || submittingScenario || button.dataset.available !== "true";
+  });
   for (const session of sessions.values()) {
     const count = active.filter((item) => item.sessionId === session.id).length;
     session.state.textContent = count ? `${count} 条处理中` : "空闲";
@@ -32,7 +44,8 @@ function addLog(item, update) {
   document.querySelector("#empty-timeline").hidden = true;
   const row = element("tr", update.error ? "failed" : update.type);
   const labels = { queued: "已入队", reply: "收到回复", completed: "已完成", error: "发送失败" };
-  const label = update.error ? `失败：${update.error}` : (update.stopped ? "已忽略空消息" : labels[update.type]);
+  // 【第三次调整】停止标志改显示为已停止传播，不再一律误认为忽略了空消息。
+  const label = update.error ? `失败：${update.error}` : (update.stopped ? "已停止传播" : labels[update.type]);
   for (const value of [`${(update.elapsed_ms ?? 0).toFixed(1)} ms`, item.sessionId, item.text, label]) {
     row.append(element("td", "", value));
   }
@@ -85,11 +98,12 @@ function addSession(id) {
   messages.setAttribute("role", "log");
   messages.setAttribute("aria-label", `会话 ${id} 的消息`);
   const empty = element("div", "session-empty");
-  empty.append(element("span", "", "↗"), element("p", "", "试试 /helloworld，观察三条回复。\n也可以输入普通消息，与当前模型聊天。"));
+  empty.append(element("span", "", "↗"), element("p", "", "从上方选择插件实验，或试试下方快捷命令。\n也可以输入普通消息，与当前模型聊天。"));
   messages.append(empty);
   const form = element("form", "composer");
   const shortcuts = element("div", "shortcuts");
-  for (const command of ["/helloworld", "/sid", "/reset"]) {
+  // 【第三次调整】快捷入口加入已加载示例插件的命令，与实验卡片共用数据。
+  for (const command of ["/helloworld", ...lessons.filter((lesson) => catalog.plugins.some((plugin) => plugin.name === lesson.plugin)).map((lesson) => lesson.commands[0]), "/sid", "/reset", "/help"]) {
     const shortcut = element("button", "shortcut", command);
     shortcut.type = "button";
     shortcut.addEventListener("click", () => sendMessage(id, command));
@@ -120,7 +134,11 @@ function addSession(id) {
   form.append(shortcuts, inputRow);
   card.append(header, messages, form);
   document.querySelector("#sessions").append(card);
-  sessions.set(id, { id, card, messages, state });
+  sessions.set(id, { id, card, messages, state, input });
+  // 【第三次调整】新建会话同步进入实验目标选择框。
+  const option = element("option", "", `会话 ${id}`);
+  option.value = id;
+  learningSession.append(option);
   refreshStats();
 }
 
@@ -142,7 +160,9 @@ async function poll() {
       } else if (update.type === "completed") {
         item.finished = true;
         item.badge.className = `request-status ${update.error ? "failed" : "done"}`;
-        item.badge.textContent = update.error ? `失败：${update.error}` : `已完成 · ${update.elapsed_ms.toFixed(1)} ms`;
+        // 【第三次调整】会话内的完成提示同步区分正常完成、停止传播和失败。
+        const state = update.stopped ? "已停止传播" : "已完成";
+        item.badge.textContent = update.error ? `失败：${update.error}` : `${state} · ${update.elapsed_ms.toFixed(1)} ms`;
       }
       addLog(item, update);
     }
@@ -168,11 +188,133 @@ document.querySelector("#clear-timeline").addEventListener("click", () => {
   document.querySelector("#empty-timeline").hidden = false;
 });
 experimentButton.addEventListener("click", async () => {
-  // Await acceptance, not completion, so same-session submission order is stable.
-  if (!await sendMessage("A", "/helloworld")) return;
-  if (!await sendMessage("A", "/sid")) return;
-  await sendMessage("B", "/sid");
+  // 只等待入队，不等待完成；既保持提交顺序，也让不同会话能交错处理。
+  // 【第三次调整】并发实验增加提交状态保护，仍只等待入队而不等待处理完成。
+  if (experimentButton.disabled) return;
+  submittingScenario = true;
+  refreshStats();
+  try {
+    if (!await sendMessage("A", "/helloworld")) return;
+    if (!await sendMessage("A", "/sid")) return;
+    await sendMessage("B", "/sid");
+  } finally {
+    submittingScenario = false;
+    refreshStats();
+  }
 });
+
+// 统一处理实验卡片与插件目录的填入操作，填入不会触发模型请求或修改配置。
+// 【第三次调整】统一处理填入命令：只编辑输入框，不提交模型请求或配置命令。
+document.querySelector("main").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-fill-command]");
+  if (!button || button.disabled) return;
+  const session = sessions.get(learningSession.value);
+  session.input.value = button.dataset.fillCommand;
+  session.input.focus();
+  session.card.scrollIntoView({ block: "nearest" });
+  learningStatus.textContent = `已填入会话 ${session.id}，修改参数后点击发送。`;
+});
+
+// 【第三次调整】新增四个学习实验，显示当前模型、预期现象、源码位置和运行入口。
+function renderLearning() {
+  const offline = catalog.provider === "mock";
+  document.querySelector("#model-notice").textContent = offline
+    ? "当前使用 Mock：所有示例离线运行，不请求真实模型。"
+    : `当前模型：${catalog.provider}。模型与工具实验会请求当前配置的模型。`;
+  for (const lesson of lessons) {
+    const available = catalog.plugins.some((plugin) => plugin.name === lesson.plugin);
+    const card = element("article", "lesson");
+    card.dataset.lesson = lesson.id;
+    const heading = element("div", "lesson-heading");
+    heading.append(element("span", "lesson-label", lesson.label));
+    heading.append(element("span", "lesson-mode", lesson.usesModel ? (offline ? "Mock 模型" : "模型请求") : "纯插件"));
+    card.append(heading, element("h3", "", lesson.title), element("p", "lesson-description", lesson.description));
+    const commands = element("div", "lesson-commands");
+    for (const command of lesson.commands) commands.append(element("code", "", command));
+    const expected = element("p", "lesson-expected", lesson.expected);
+    const source = element("small", "lesson-source", `源码：data/plugins/${lesson.source}`);
+    const actions = element("div", "lesson-actions");
+    const fill = element("button", "button secondary", "填入会话");
+    fill.type = "button";
+    fill.disabled = !available;
+    fill.dataset.fillCommand = lesson.commands[0];
+    const run = element("button", "button primary", available ? "运行示例 ↗" : "插件未加载");
+    run.type = "button";
+    run.dataset.runLesson = lesson.id;
+    run.dataset.available = String(available);
+    run.disabled = true;
+    run.addEventListener("click", async () => {
+      if (run.disabled) return;
+      const target = learningSession.value;
+      submittingScenario = true;
+      learningStatus.textContent = `正在向会话 ${target} 提交「${lesson.title}」，请在会话和时间线查看结果。`;
+      refreshStats();
+      try {
+        for (const command of lesson.commands) {
+          if (!await sendMessage(target, command)) {
+            learningStatus.textContent = "示例提交中断，请查看会话中的失败提示。";
+            break;
+          }
+        }
+      } finally {
+        submittingScenario = false;
+        refreshStats();
+      }
+    });
+    actions.append(fill, run);
+    card.append(commands, expected, source, actions);
+    document.querySelector("#lessons").append(card);
+  }
+}
+
+// 【第三次调整】新增实际插件目录，展示命令、参数、过滤器、钩子与模型工具。
+function renderCatalog() {
+  document.querySelector("#plugin-count").textContent = catalog.plugins.length;
+  document.querySelector("#browser-identity").textContent = `${catalog.sender_id} · ${catalog.is_admin ? "管理员" : "普通成员"}`;
+  if (!catalog.plugins.length) {
+    document.querySelector("#plugin-catalog").append(element("p", "workspace-note", "本次启动没有可展示的插件声明。"));
+  }
+  for (const plugin of catalog.plugins) {
+    const details = element("details", "plugin");
+    const summary = element("summary", "plugin-heading");
+    const name = element("span", "plugin-name", plugin.name);
+    name.append(element("small", "", plugin.version ? `v${plugin.version}` : "内置插件"));
+    summary.append(name, element("span", "plugin-counts", `${plugin.commands.length} 命令 · ${plugin.listeners.length} 监听 · ${plugin.hooks.length} 钩子 · ${plugin.tools.length} 工具`));
+    const content = element("div", "plugin-content");
+    if (plugin.desc) content.append(element("p", "plugin-description", plugin.desc));
+    if (plugin.configurable) content.append(element("p", "plugin-config", "支持 _conf_schema.json 与 save_config()，具体配置入口由插件提供。"));
+    for (const command of plugin.commands) {
+      const row = element("div", "catalog-command");
+      row.append(element("code", "command-usage", command.usage));
+      if (command.names.length > 1) row.append(element("small", "command-aliases", `别名：${command.names.slice(1).join("、")}`));
+      const filters = command.filters.map((name) => filterLabels[name] || `自定义：${name}`);
+      row.append(element("small", "command-filters", `${filters.join(" + ")} · 优先级 ${command.priority}`));
+      const fill = element("button", "button quiet", "填入用法");
+      fill.type = "button";
+      fill.dataset.fillCommand = command.usage;
+      row.append(fill);
+      content.append(row);
+    }
+    for (const listener of plugin.listeners) {
+      content.append(element("p", "catalog-listener", `监听器 ${listener.handler} · ${listener.filters.map((name) => filterLabels[name] || `自定义：${name}`).join(" + ")} · 优先级 ${listener.priority}`));
+    }
+    if (plugin.hooks.length) {
+      const hooks = element("ul", "catalog-hooks");
+      for (const hook of plugin.hooks) hooks.append(element("li", "", hookLabels[hook] || hook));
+      content.append(hooks);
+    }
+    for (const tool of plugin.tools) {
+      const row = element("div", "catalog-tool");
+      row.append(element("strong", "", `工具 · ${tool.name}`), element("p", "", tool.description));
+      content.append(row);
+    }
+    details.append(summary, content);
+    document.querySelector("#plugin-catalog").append(details);
+  }
+}
+
+renderLearning();
+renderCatalog();
 addSession("A");
 addSession("B");
 poll();

@@ -1,16 +1,10 @@
-"""唤醒与匹配：标准化输入，并选出要执行的插件处理器。
-
-【第二阶段调整】不再按命令名直接查 handlers、设置单个 activated_handler，
-而是逐个检查 StarHandlerMetadata.event_filters，把匹配列表写入事件 extras。
-这里只决定“执行谁”，不执行插件方法，也不调用模型。
-
-
-"""
+"""匹配处理器声明，并为每个处理器分别保存解析参数。"""
 
 import logging
 
 from ...platform.astr_message_event import AstrMessageEvent
-from ...star.star_handler import EventType, StarHandlerMetadata
+from ...star.filter import CommandFilter, PermissionTypeFilter
+from ...star.star_handler import EventType
 from ..stage import Stage, register_stage
 
 logger = logging.getLogger(__name__)
@@ -18,33 +12,117 @@ logger = logging.getLogger(__name__)
 
 @register_stage
 class WakingCheckStage(Stage[None]):
-    """放行非空终端私聊，并按处理器的全部过滤条件进行匹配。"""
+    """规范输入、分配权限角色，并选择消息处理器。"""
 
     async def process(self, event: AstrMessageEvent) -> None:
-        """【第二阶段调整】将匹配到的元数据列表写入事件，交给后续阶段执行。
+        """检查过滤条件，此阶段不执行插件方法。
 
         Args:
-            event: 当前消息事件，extras 用于保存 activated_handlers。
+            event: 输入事件，也用于向后续阶段交接各处理器的参数。
         """
-        logger.debug("[wakingStage_check] Received event:\n%s", event)
-        # 修改底层消息，所有阶段和插件读到的都是同一份去除首尾空白的文本。
         event.message_obj.message_str = event.message_str.strip()
         event.set_extra("activated_handlers", [])
+        # 【第三次调整】按处理器分别保存解析参数，避免命令参数被传给无关监听器。
+        event.set_extra("handlers_parsed_params", {})
         if not event.message_str:
-            # 空消息不生成回复，只设置停止标志；调度器据此跳过后续阶段，总线仍会通知事件完成。
             event.stop_event()
             return
-        activated = []
-        # 【第二阶段调整】扫描元数据，不直接调用插件。每个 handler 代表一个已经绑定到实例的方法。
-        handler: StarHandlerMetadata
-        for handler in self.ctx.plugin_manager.star_handlers:
-            if handler.event_type is not EventType.AdapterMessageEvent:
+        # 【第三次调整】根据服务端管理员配置分配角色，不接受消息正文自行声明权限。
+        if event.get_sender_id() in self.ctx.config.admins_id:
+            event.role = "admin"
+        activated = []  # 记录通过的StarHandlerMetaData
+        parsed = {}
+        for metadata in (
+            self.ctx.plugin_manager.star_handlers
+        ):  # handlers是根据优先级排好序的， 对每一个handler
+            if metadata.event_type is not EventType.AdapterMessageEvent:
                 continue
-            # 同一处理器的所有过滤条件都通过才激活；不同处理器可以同时匹配，结果保存在列表中。
-            if all(
-                event_filter.filter(event, self.ctx.config)
-                for event_filter in handler.event_filters
-            ):
-                activated.append(handler)
-        # 【第二阶段新增】extras 是单条事件的交接区，下一阶段从相同键读取列表，不使用全局临时变量。
-        event.set_extra("activated_handlers", activated)
+            event.extras.pop("parsed_params", None)
+            # 先匹配命令路径，再检查权限，不受装饰器书写
+            # 顺序影响，避免无关的管理员命令拒绝所有普通消息。
+            # 【第三次调整】先匹配命令及其他条件，再检查权限，不依赖装饰器书写顺序。
+            conditions = sorted(  # 对HandlerFilter 们排序
+                metadata.event_filters,
+                key=lambda item: (
+                    0
+                    if isinstance(item, CommandFilter)
+                    else 2
+                    if isinstance(item, PermissionTypeFilter)
+                    else 1
+                ),
+            )
+            try:
+                passed = bool(conditions)  # True
+                for condition in conditions:
+                    if not condition.filter(
+                        event, self.ctx.config
+                    ):  # 这是解析参数的时机
+                        # 有一个没通过就不通过了
+                        passed = False
+                        if (
+                            isinstance(condition, PermissionTypeFilter)
+                            and condition.raise_error
+                        ):
+                            raise ValueError(  # 权限原因导致未通过要提示
+                                "Permission denied: administrator required."
+                            )
+                        break
+            except Exception as exc:
+                # 由 ProcessStage 将错误交给常规的装饰和
+                # 发送阶段，同时跳过插件调用和默认模型请求。
+                logger.warning(
+                    "[plugin] Filter %s failed: %s", metadata.handler_full_name, exc
+                )
+                # 【第三次调整】过滤或参数错误交给后续阶段统一回复，并阻止处理器和默认模型请求。
+                event.set_extra("filter_error", str(exc))
+                event.extras.pop("parsed_params", None)
+                return
+            if passed:  # 通过了
+                activated.append(metadata)
+                parsed[metadata.handler_full_name] = event.get_extra(
+                    "parsed_params",
+                    {},  # CommandFilter 的 filter会填写这个字段
+                )
+            event.extras.pop(
+                "parsed_params", None
+            )  # 解析的参数已经存好了， 清空这个字段， 解析下一个handler的
+        event.set_extra(
+            "activated_handlers", activated
+        )  # 存储激活的StarHandlerMetaData
+        event.set_extra(
+            "handlers_parsed_params", parsed
+        )  # 存储每个handler对应的解析好的参数
+        # 指令组只声明结构，不执行用于说明结构的函数体。
+        # 单独输入指令组名称时，列出已登记的子命令。
+        text = " ".join(event.message_str.split())
+        # 【第三次调整】新增直接输入组名时的子命令帮助，同时检查组及父组的过滤条件。
+        for group in self.ctx.plugin_manager.command_groups:
+            if any(text == "/" + path for path in group.get_complete_command_names()):
+                conditions = []
+                parent = group
+                while parent is not None:
+                    conditions.extend(parent.event_filters)
+                    parent = parent.parent
+                try:
+                    for condition in conditions:
+                        if not condition.filter(event, self.ctx.config):
+                            if (
+                                isinstance(condition, PermissionTypeFilter)
+                                and condition.raise_error
+                            ):
+                                raise ValueError(
+                                    "Permission denied: administrator required."
+                                )
+                            break
+                    else:
+                        names = [
+                            "/" + name
+                            for child in group.children
+                            for name in child.get_complete_command_names()
+                        ]
+                        event.set_extra(
+                            "filter_error", "Subcommands: " + ", ".join(names)
+                        )
+                except Exception as exc:
+                    event.set_extra("filter_error", str(exc))
+                break

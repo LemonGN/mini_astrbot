@@ -37,36 +37,78 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
 
         logger.debug("[starRequestSubStage_check] Received event:\n%s", event)
 
-        for metadata in event.get_extra("activated_handlers", []):
+        for metadata in event.get_extra(
+            "activated_handlers", []
+        ):  # 对每一个 handlerMetadata
             if event.is_stopped():
                 break
             logger.info("[plugin] Executing %s.", metadata.handler_name)
             try:
-                # handler 是绑定方法，self 已经绑定到插件实例；这里只传 event。
+                # handler 是绑定方法，self 已由插件实例绑定；调用参数见下方本轮调整。
                 # 调用后可能得到协程对象，也可能得到异步生成器，此时还没有执行函数体。
-                output = metadata.handler(event)
-                if isinstance(output, AsyncGenerator):
+                # 【第三次调整】调用扩展为 handler(event, **parameters)，不再只传 event。
+                parameters = event.get_extra("handlers_parsed_params", {}).get(
+                    metadata.handler_full_name, {}
+                )
+                output = metadata.handler(event, **parameters)  # 输入参数，调用 handler
+                # 注意： handler 的类型是：
+                #  Callable[...,Awaitable[None] | AsyncGenerator[MessageEventResult | ProviderRequest, None],]
+                if isinstance(output, AsyncGenerator):  #
                     # 与调度器、ProcessStage 的 aclosing 连成清理链：外层关闭时，最内层插件生成器也会被关闭。
                     async with aclosing(output):
                         async for result in output:
                             # 插件这一层 yield 的是回复数据；保存到 event.result 后，再用 yield None 向外层发控制信号。
                             if isinstance(result, MessageEventResult):
+                                # 【第三次调整】标记插件已准备回复，后续不会额外触发默认模型聊天。
+                                event.set_extra("plugin_handled", True)
+                                # plugin_handled 表示这条消息已经有插件产出了回复，或安排了模型请求；插件流程结束后，不需要再走框架的默认兜底处理
                                 event.set_result(result)
                                 yield None
                             # 【第二阶段新增分支】把请求原样交回 ProcessStage，本子阶段不调用 Runner 或 SDK。
                             elif isinstance(result, ProviderRequest):
+                                event.set_extra("plugin_handled", True)
                                 # 先清掉可能遗留的纯文本结果，避免模型请求分支误发送上一条回复。
                                 event.clear_result()
                                 yield result
+                            # 【第三次调整】生成器可空产出交出控制权，也可通过 set_result() 准备回复。
+                            elif (
+                                result is None
+                            ):  # 插件set result了， 不用在这里 set result了
+                                if (
+                                    event.get_result() is not None
+                                ):  # 如果插件没产生结果或者模型调用，那就不置位，让外边继续进行
+                                    event.set_extra("plugin_handled", True)
+                                yield None
                             else:
                                 raise TypeError(
                                     "Plugins must yield MessageEventResult or ProviderRequest."
                                 )
                             event.clear_result()
-                else:
+                else:  # 如果是 Awaitable
                     # 普通协程插件自行 set_result，例如 /sid；等待结束后同样让外层执行一次下游。
-                    await output
+                    # 【第三次调整】协程处理器既可设置事件结果，也可直接返回文本结果对象。
+                    result = await output
+                    if isinstance(result, MessageEventResult):
+                        event.set_result(result)
+                    elif result is not None:
+                        raise TypeError(
+                            "Coroutine handlers must return a result or None."
+                        )
+                    if event.get_result() is not None:
+                        event.set_extra("plugin_handled", True)
                     yield None  # RECALL: 结果不通过yield传递， 而是通过 result
+            # 【第三次调整】普通插件异常记录并回复提示，后续处理器可继续；取消不在此处吞掉。
+            except Exception:
+                logger.exception(
+                    "[plugin] Handler %s failed.", metadata.handler_full_name
+                )
+                event.set_extra("plugin_handled", True)
+                event.set_result(
+                    event.plain_result(
+                        f"Plugin handler failed: {metadata.handler_name}."
+                    )
+                )
+                yield None
             finally:
                 # 正常结束、发送异常或外层提前关闭时都会清理，避免下一处理器沿用旧结果。
-                event.clear_result()
+                event.clear_result()  # 插件结束后， 清空 result

@@ -13,6 +13,7 @@ from typing import Any
 from ..message.message_event_result import MessageEventResult
 from ..provider.entities import ProviderRequest
 from .astrbot_message import AstrBotMessage
+from .message_type import MessageType
 
 
 @dataclass
@@ -30,7 +31,7 @@ class AstrMessageEvent:
     """
 
     # 持有输入消息对象的引用，不是继承 AstrBotMessage；后续阶段共享的正是这个对象。
-    message_obj: AstrBotMessage
+    message_obj: AstrBotMessage  # msg + sender_id + session_id + type + group_id
     platform_id: str = "terminal"
     result: MessageEventResult | None = None
     stopped: bool = False
@@ -39,12 +40,14 @@ class AstrMessageEvent:
     completed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     # 【第二阶段新增】每条事件创建独立字典，activated_handlers 与 provider_request 不会串到其他消息。
     extras: dict[str, Any] = field(default_factory=dict, repr=False)
+    # 【第三次调整】事件增加由框架分配的权限角色，供权限过滤器使用。
+    role: str = "member"
 
     def __repr__(self) -> str:
-        """Describe the input message and current processing state.
+        """展示输入消息及当前处理状态。
 
         Returns:
-            An indented multiline representation of the message and state.
+            包含消息与状态的缩进多行文本。
         """
         values = {
             "message_obj": self.message_obj,
@@ -73,15 +76,85 @@ class AstrMessageEvent:
         # @property 让插件像读取成员一样读取文本；它不另存一份字符串，实际数据仍在 message_obj。
         return self.message_obj.message_str
 
+    # 【第三次调整】会话键读取实际消息类别，不再固定写成 FriendMessage。
     @property
-    def unified_msg_origin(self) -> str:
+    def unified_msg_origin(self) -> str:  # UMO 统一信息来源标记
         """组合平台、消息类型与会话标识，供历史隔离和任务互斥共同使用。
 
         Returns:
             例如 terminal:FriendMessage:local 的统一来源键。
         """
-        # UMO 同时作为会话历史键和总线锁的键，必须把平台与会话一并考虑；Mini 固定模拟私聊类型。
-        return f"{self.platform_id}:FriendMessage:{self.message_obj.session_id}"
+        # UMO 同时作为历史键和会话锁键，包含平台、消息类别与会话；默认适配器仍模拟私聊。
+        return (
+            f"{self.platform_id}:{self.message_obj.type.value}:"
+            f"{self.message_obj.session_id}"
+        )
+
+    # 【第三次调整】新增一组与 AstrBot 同名的访问接口，覆盖文本、身份、类别与权限。
+    def get_message_str(self) -> str:
+        """读取当前输入文本。
+
+        Returns:
+            过滤器和插件处理器共同读取的消息文本。
+        """
+        return self.message_str
+
+    def get_sender_id(self) -> str:
+        """读取平台适配器提供的用户标识。
+
+        Returns:
+            发送者标识，与会话标识相互独立。
+        """
+        return self.message_obj.sender_id
+
+    def get_group_id(self) -> str:
+        """读取当前群聊标识。
+
+        Returns:
+            群聊标识；私聊时为空字符串。
+        """
+        return self.message_obj.group_id
+
+    def get_message_type(self) -> MessageType:  # Enum: Group Friend Other
+        """读取标准化后的消息类别。
+
+        Returns:
+            平台适配器提供的消息类别。
+        """
+        return self.message_obj.type
+
+    def get_platform_name(self) -> str:
+        """读取平台适配器名称。
+
+        Returns:
+            Mini 的终端或网页适配器标识。
+        """
+        return self.platform_id
+
+    def is_private_chat(self) -> bool:
+        """判断当前事件是否为私聊消息。
+
+        Returns:
+            平台适配器是否将消息标记为私聊。
+        """
+        return self.get_message_type() is MessageType.FRIEND_MESSAGE
+
+    def is_admin(self) -> bool:
+        """检查框架分配的角色是否为管理员。
+
+        Returns:
+            发送者是否为配置中指定的管理员。
+        """
+        return self.role == "admin"
+
+    # 【第三次调整】新增待发送结果读取接口，供结果装饰钩子使用。
+    def get_result(self) -> MessageEventResult | None:
+        """读取等待装饰和发送的当前回复。
+
+        Returns:
+            当前待发送的结果；尚未准备回复时为 None。
+        """
+        return self.result
 
     def get_sender_name(self) -> str:
         """获取终端示例的显示名称。
@@ -110,29 +183,50 @@ class AstrMessageEvent:
         """
         return MessageEventResult(text)
 
-    def request_llm(self, prompt: str) -> ProviderRequest:
-        """Create a model request for the plugin to yield to the pipeline.
+    # 【第三次调整】扩展已有请求接口，增加请求专属系统指令与显式上下文。
+    def request_llm(  # 用于封装请求
+        self,
+        prompt: str,
+        *,
+        system_prompt: str = "",
+        contexts: list[dict[str, Any]] | None = None,
+    ) -> ProviderRequest:
+        """创建模型请求，供插件通过 yield 交给流水线。
 
         Args:
-            prompt: User text submitted to the Agent.
+            prompt: 提交给 Agent 的用户提示词。
+            system_prompt: 仅用于本次请求的系统指令，不修改全局配置。
+            contexts: 显式指定的上下文；为 None 时加载当前会话历史。
 
         Returns:
-            Request data; this method does not execute the model.
+            模型请求数据；本方法不执行模型调用。
         """
-        return ProviderRequest(prompt=prompt)
+        return ProviderRequest(
+            prompt=prompt, system_prompt=system_prompt, contexts=contexts
+        )
 
-    def set_result(self, result: MessageEventResult) -> None:
+    # 【第三次调整】扩展已有结果设置接口：允许直接传入字符串。
+    def set_result(self, result: MessageEventResult | str) -> None:
         """保存当前结果，等待装饰和发送阶段处理。
 
         Args:
             result: 插件或 Agent 生成的待发送回复。
         """
         # 只保存待发送数据；真正发送要等 RespondStage 调用平台实现的 send。
-        self.result = result
+        self.result = MessageEventResult(result) if isinstance(result, str) else result
 
     def clear_result(self) -> None:
         """【第二阶段新增接口】清理已消费的结果，避免下一次 yield 重复装饰或发送。"""
         self.result = None
+
+    # 【第三次调整】新增空结果构造入口，支持 make_result().message() 链式写法。
+    def make_result(self) -> MessageEventResult:
+        """创建空结果，支持链式构造，但不立即安排发送。
+
+        Returns:
+            可通过 message() 追加文本的新结果对象。
+        """
+        return MessageEventResult()
 
     def set_extra(self, key: str, value: Any) -> None:
         """【第二阶段新增接口】保存单条事件的跨阶段交接数据。
@@ -144,7 +238,8 @@ class AstrMessageEvent:
         # 保存引用而不是深拷贝。适合在同一个 event 内交接，不应把它当跨事件共享的服务容器。
         self.extras[key] = value
 
-    def get_extra(self, key: str, default: Any = None) -> Any:
+    # 【第三次调整】扩展已有读取接口：不传 key 时读取整个事件扩展字典。
+    def get_extra(self, key: str | None = None, default: Any = None) -> Any:
         """【第二阶段新增接口】读取先前阶段写入的数据。
 
         Args:
@@ -154,7 +249,7 @@ class AstrMessageEvent:
         Returns:
             已保存的数据或 default。
         """
-        return self.extras.get(key, default)
+        return self.extras if key is None else self.extras.get(key, default)
 
     def stop_event(self) -> None:
         """只设置停止传播标志，不发送回复，也不设置 completed。"""

@@ -1,0 +1,5 @@
+# 【第三次调整】新增学习插件元数据，由插件管理器在加载时读取。
+name: llm_lab
+author: Mini AstrBot
+desc: 学习模型请求与响应钩子、发送钩子和插件工具
+version: 1.0.0

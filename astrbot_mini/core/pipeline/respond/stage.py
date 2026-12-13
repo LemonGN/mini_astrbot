@@ -7,9 +7,11 @@
 import logging
 
 from ...platform.astr_message_event import AstrMessageEvent
+from ...star.star_handler import EventType
 from ..stage import Stage, register_stage
 
 logger = logging.getLogger(__name__)
+
 
 @register_stage
 class RespondStage(Stage[None]):
@@ -25,3 +27,7 @@ class RespondStage(Stage[None]):
         if event.result is not None:
             # 多态调用：终端事件打印文本；若换成其他平台，可重写 send，流水线无须修改。
             await event.send(event.result)
+            # 【第三次调整】只有 send 成功返回后，才触发新增的 after_message_sent 钩子。
+            await self.ctx.plugin_manager.call_event(
+                EventType.OnAfterMessageSentEvent, event
+            )

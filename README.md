@@ -1,6 +1,16 @@
 # Mini AstrBot：可运行的原理学习版
 
-> 当前实现已增加 Flask 网页适配器和多会话并发实验页面。网页启动方式与新调用链见 [架构学习文档：Flask 网页并发实验](README_ARCHITECTURE.md#flask-web)。本文其余内容保留为第一阶段学习记录。
+> **插件开发从 [插件学习指南](PLUGIN_GUIDE.md) 开始。** 当前已支持类型化命令参数、别名与嵌套指令组、权限/消息类型/正则/自定义过滤器、优先级、配置文件、常用生命周期与模型钩子、插件 LLM 工具。三个新例子位于 `data/plugins/commands_lab`、`events_lab`、`llm_lab`。
+>
+> 消息怎样分支、各层 `yield` 怎样恢复、递归和停止发生在哪里，见 [事件流学习指南](EVENT_FLOW.md)。
+>
+> 本次插件机制改进及中文注释调整的记录见 [改动总结](PLUGIN_CHANGES.md)。
+>
+> 网页已同步升级为插件学习工作台：可选择目标会话运行四个实验，并查看实际加载的命令、参数、过滤器、钩子与工具。原有并发实验继续保留；更新后请重启 Mini 并刷新页面。
+>
+> 终端离线学习：`python -X utf8 mini_astrbot/main.py --platform terminal --provider mock`。网页学习：`python -X utf8 mini_astrbot/main.py --platform web --provider mock`，浏览器访问 `http://127.0.0.1:6190`。升级后先安装 `mini_astrbot/requirements.txt`，其中增加了读取插件 `metadata.yaml` 的 PyYAML。
+>
+> 网页并发实验见 [架构学习文档](README_ARCHITECTURE.md#flask-web)。下文保留早期学习记录；当前插件行为、运行命令和简化边界以 [插件学习指南](PLUGIN_GUIDE.md) 为准。当前 CLI 默认网页平台，运行终端或 demo 时请显式加 `--platform terminal`；离线运行请显式加 `--provider mock`。
 
 这个小程序保留 AstrBot 的主要分层和命名：启动器、生命周期、平台适配器、事件总线、流水线、Star 插件、Provider、Agent 和会话历史。
 

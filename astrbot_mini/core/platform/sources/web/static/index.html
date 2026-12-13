@@ -1,10 +1,12 @@
 <!doctype html>
+<!-- 【第三次调整】页面扩展为插件学习工作台，以下标记定位新增入口和数据交接。 -->
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="description" content="Mini AstrBot 多会话消息并发实验室">
-    <title>Mini AstrBot · 并发实验室</title>
+    <meta name="description" content="Mini AstrBot 插件学习工作台：体验命令、过滤器、钩子、工具与多会话并发">
+    <title>Mini AstrBot · 插件学习工作台</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23345deb'/%3E%3Ctext x='32' y='46' text-anchor='middle' font-size='48' fill='white'%3E✳%3C/text%3E%3C/svg%3E">
     <link rel="stylesheet" href="/static/style.css">
     <script type="module" src="/static/app.js"></script>
   </head>
@@ -15,27 +17,53 @@
           <span class="brand-icon" aria-hidden="true">✳</span>
           <span>Mini AstrBot <span class="brand-divider">/</span> <span class="brand-subtitle">学习工作台</span></span>
         </a>
+        <!-- 【第三次调整】新增页内导航，定位插件实验、会话、插件目录与时间线。 -->
+        <nav class="section-nav" aria-label="页面导航">
+          <a href="#learning-title">插件实验</a><a href="#sessions-title">会话</a><a href="#plugins-title">已加载插件</a><a href="#timeline-title">时间线</a>
+        </nav>
         <span class="connection" id="connection" role="status">正在连接…</span>
       </header>
 
       <main>
         <section class="intro" aria-labelledby="page-title">
           <div>
-            <p class="eyebrow">让消息的执行顺序，看得见</p>
-            <h1 id="page-title">多会话并发实验室<span class="title-dot">.</span></h1>
-            <p class="intro-copy">在一个页面里扮演多个会话，观察回复如何交错发生。<br>不同会话可以并发，同一会话依次处理。</p>
+            <p class="eyebrow">从一条消息，读懂一个插件</p>
+            <h1 id="page-title">插件学习工作台<span class="title-dot">.</span></h1>
+            <p class="intro-copy">运行命令，观察过滤与钩子，体验模型调用插件工具。<br>保留多会话并发实验室：不同会话并发，同一会话依次处理。</p>
           </div>
           <div class="stats" aria-label="实验统计">
+            <div><strong id="plugin-count">—</strong><span>个插件</span></div>
             <div><strong id="session-count">2</strong><span>个会话</span></div>
             <div><strong id="pending-count">0</strong><span>条处理中</span></div>
             <div><strong id="completed-count">0</strong><span>条已结束</span></div>
           </div>
         </section>
 
+        <!-- 【第三次调整】新增实验区、目标会话选择和静态机制示意，不是实时追踪。 -->
+        <section class="learning-section" aria-labelledby="learning-title">
+          <div class="section-heading">
+            <div><h2 id="learning-title">插件实验 <span class="section-tag">跟着例子学</span></h2><p id="model-notice">正在读取当前运行配置…</p></div>
+            <label class="session-picker">目标会话 <select id="learning-session" aria-label="插件实验的目标会话"></select></label>
+          </div>
+          <div class="lesson-grid" id="lessons"></div>
+          <p class="learning-status" id="learning-status" role="status">选择「运行示例」直接体验，或先填入会话修改参数。</p>
+          <details class="mechanism">
+            <summary>一条消息如何经过插件？<span>流程示意</span></summary>
+            <ol class="flow">
+              <li><strong>收到消息</strong><span>按会话排队</span></li>
+              <li><strong>过滤与解析</strong><span>匹配条件，注入参数</span></li>
+              <li><strong>执行插件</strong><span>yield 回复或模型请求</span></li>
+              <li><strong>模型与工具</strong><span>按需请求，钩子参与</span></li>
+              <li><strong>装饰与发送</strong><span>逐条回复，再恢复插件</span></li>
+            </ol>
+            <p>这是机制示意，不是单条消息的实时追踪。实际入队、回复、完成顺序在下方时间线中展示。</p>
+          </details>
+        </section>
+
         <section class="experiment" aria-labelledby="experiment-title">
           <div class="experiment-icon" aria-hidden="true">↗</div>
           <div class="experiment-copy">
-            <h2 id="experiment-title">先做一个对照实验</h2>
+            <h2 id="experiment-title">多会话并发对照实验</h2>
             <p>依次提交 <code>A: /helloworld</code>、<code>A: /sid</code>、<code>B: /sid</code>。B 可以先回复，A 的 /sid 要等三条问候结束。</p>
           </div>
           <button class="button primary" id="experiment-button" type="button" disabled>运行对照实验 <span aria-hidden="true">↗</span></button>
@@ -43,11 +71,21 @@
 
         <section class="workspace" aria-labelledby="sessions-title">
           <div class="section-heading">
-            <div><h2 id="sessions-title">会话窗口</h2><p>可以在上一条还没结束时继续发送，观察同会话排队。</p></div>
+            <div><h2 id="sessions-title">会话窗口</h2><p>快捷命令可直接运行；手动输入也可在上一条结束前继续发送。</p></div>
             <button class="button secondary" id="add-session" type="button">＋ 新建会话</button>
           </div>
           <div class="session-grid" id="sessions"></div>
           <p class="workspace-note">会话历史保存在当前服务的内存中；多个浏览器标签页使用相同会话 ID 时，共享历史和处理顺序。<code>/reset</code> 可清空该会话历史。</p>
+        </section>
+
+        <!-- 【第三次调整】新增已加载插件目录，前端依据真实注册快照生成内容。 -->
+        <section class="plugins-section" aria-labelledby="plugins-title">
+          <div class="section-heading">
+            <div><h2 id="plugins-title">已加载插件</h2><p>来自本次启动的实际注册信息；展开查看用法、过滤器、钩子和工具。</p></div>
+            <span class="identity" id="browser-identity"></span>
+          </div>
+          <div class="plugin-grid" id="plugin-catalog"></div>
+          <p class="workspace-note">「填入用法」中的尖括号表示必填参数，方括号表示可选参数，发送前请替换成实际值。修改插件源码后重启服务并刷新页面。</p>
         </section>
 
         <section class="timeline-section" aria-labelledby="timeline-title">
@@ -60,12 +98,14 @@
               <thead><tr><th scope="col">耗时</th><th scope="col">会话</th><th scope="col">消息</th><th scope="col">事件</th></tr></thead>
               <tbody id="timeline-body"></tbody>
             </table>
-            <p class="empty-timeline" id="empty-timeline">发送一条消息，或点击「运行对照实验」，在这里观察执行顺序。</p>
+            <p class="empty-timeline" id="empty-timeline">运行插件示例、发送消息或运行对照实验，在这里观察执行顺序。</p>
           </div>
         </section>
         <p class="page-error" id="page-error" role="alert" hidden></p>
       </main>
-      <footer><span>Mini AstrBot · Learn by following a message.</span><span>Flask 网页入口 · 本地运行</span></footer>
+      <footer><span>Mini AstrBot · 跟着一条消息学习插件机制</span><span>Flask 网页入口 · 本地运行</span></footer>
     </div>
+    <!-- 【第三次调整】由 Flask 的 tojson 安全嵌入只读快照，不包含插件配置值。 -->
+    <script type="application/json" id="learning-catalog">{{ catalog | tojson }}</script>
   </body>
 </html>

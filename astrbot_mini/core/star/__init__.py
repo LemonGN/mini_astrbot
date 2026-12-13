@@ -1,1 +1,2 @@
-"""Plugin base classes, command registration, and loading."""
+"""提供插件基类、命令注册和插件加载机制。"""
+# 【第三次调整】本轮仅统一包说明为中文，插件注册与加载不在此处实现。

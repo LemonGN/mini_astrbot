@@ -1,4 +1,5 @@
-"""Publish browser replies while EventBus retains ownership of processing."""
+"""向浏览器发布回复，由 EventBus 继续管理消息处理任务。"""
+# 【第三次调整】本轮仅统一中文说明；入队、回复和完成通知的数据协议不变。
 
 from __future__ import annotations
 
@@ -13,14 +14,14 @@ from ...astr_message_event import AstrMessageEvent
 
 @dataclass(repr=False)
 class WebMessageEvent(AstrMessageEvent):
-    """Associate a message with a browser's thread-safe update stream.
+    """将消息关联到浏览器对应的线程安全通知流。
 
     Attributes:
-        platform_id: Namespace used for session history and locks.
-        request_id: Identifier for one submitted message, not a session.
-        updates: Browser update list shared with Flask's polling endpoint.
-        update_lock: Protects updates across Flask threads and the event loop.
-        submitted_at: Monotonic timestamp used to report elapsed milliseconds.
+        platform_id: 会话历史和锁使用的平台命名空间。
+        request_id: 单条提交消息的标识，与会话标识不同。
+        updates: 与 Flask 轮询接口共享的浏览器通知列表。
+        update_lock: 保护 Flask 线程和事件循环之间共享的通知列表。
+        submitted_at: 用于计算消息耗时的单调时钟时间戳。
     """
 
     platform_id: str = "web"
@@ -30,11 +31,11 @@ class WebMessageEvent(AstrMessageEvent):
     submitted_at: float = field(default_factory=perf_counter)
 
     def publish(self, kind: str, text: str | None = None) -> None:
-        """Append queued, reply, or completed updates in their original order.
+        """按实际发生顺序追加入队、回复或完成通知。
 
         Args:
-            kind: Update type understood by the browser.
-            text: Reply content, omitted for queue and completion notifications.
+            kind: 浏览器能够识别的通知类型。
+            text: 回复正文；入队和完成通知中省略此字段。
         """
         update = {
             "type": kind,
@@ -51,9 +52,9 @@ class WebMessageEvent(AstrMessageEvent):
             self.updates.append(update)
 
     async def send(self, result: MessageEventResult) -> None:
-        """Publish each reply immediately instead of waiting for event completion.
+        """每条回复产生后立即发布，不等待整条消息处理结束。
 
         Args:
-            result: Decorated reply supplied by RespondStage.
+            result: RespondStage 提供的已装饰回复。
         """
         self.publish("reply", result.text)

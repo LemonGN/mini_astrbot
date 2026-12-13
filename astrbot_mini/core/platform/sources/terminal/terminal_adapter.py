@@ -81,7 +81,7 @@ class TerminalAdapter(Platform):
             # 入队不代表处理完成；等待通知时让出执行权，总线才可消费队列。
             # 一条事件可能没有回复，也可能由插件 yield 多条回复，最终都只在
             # 整条流水线结束后设置 completed，再继续读取下一条输入。
-            await event.completed.wait()    
+            await event.completed.wait()
             #  asyncio.Event 是一个信号，由总线来置位
             if event.error:
                 raise RuntimeError(event.error)
