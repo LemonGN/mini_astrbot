@@ -16,6 +16,27 @@
 
 先运行，再带着一条消息读代码。需要 Python 3.10 或更高版本，无须启动原版 AstrBot。默认使用真实 DeepSeek API，也保留无需密钥的离线模拟模式。
 
+## 开源协议与来源
+
+本项目采用 **GNU Affero General Public License v3.0 或后续版本（AGPL-3.0-or-later）**，完整条款见 [LICENSE](LICENSE)。在遵守该协议的前提下，你可以使用、修改和再分发本项目。
+
+Mini AstrBot 是由 LemonGN 维护的独立教学改编项目，参考 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的架构与接口，并移植、简化了 [Soulter/helloworld](https://github.com/Soulter/helloworld) 插件示例。它不是 AstrBot 官方发行版，也不保证兼容全部原版插件。
+
+上游版权声明保留如下，相关代码的版权仍归原作者及贡献者所有：
+
+```text
+AstrBot: Copyright (C) 2022-2099 Soulter
+Hello World plugin: Copyright (C) 2022-2099 AstrBot Plugin Authors
+Mini AstrBot original additions and modifications: Copyright (C) 2026 LemonGN
+SPDX-License-Identifier: AGPL-3.0-or-later
+```
+
+修改说明（2026-12-13）：本教学版使用独立的 `astrbot_mini` 包，精简原版组件，并提供终端与 Flask 网页适配器、DeepSeek 与 Mock Provider、插件学习示例、工具调用及事件流学习文档。具体提交历史见 [本项目仓库](https://github.com/LemonGN/mini_astrbot)。
+
+本程序是自由软件，你可以按照自由软件基金会发布的 GNU AGPL 第 3 版，或自行选择的任何后续版本，重新分发和修改它。本程序不提供任何担保，包括适销性或特定用途适用性的默示担保；详情以 LICENSE 为准。单独安装的第三方依赖保留各自的许可证。
+
+再分发时应保留许可证及相关版权、修改和无担保声明。通过网络提供修改版服务时，应按 AGPL 第 13 条向交互用户提供该运行版本的完整对应源码。网页页脚提供源码与许可证入口；部署自行修改的版本时，请将源码链接更新为实际运行版本的对应源码地址。
+
 ## 1. 安装 SDK 并配置 DeepSeek
 
 在原项目根目录 `D:\study\AstrBot` 执行：
