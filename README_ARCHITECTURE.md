@@ -1,5 +1,7 @@
 # Mini AstrBot：第二阶段架构学习路径
 
+> 2.0 已补齐九个顶层阶段和四个子阶段。当前阶段设置和运行实验见 [事件流学习指南](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。
+>
 > 已新增 Flask 网页适配器，可在浏览器中模拟多个会话并验证并发。启动方式见 [第 11 节](#flask-web)。当前插件功能和新示例见 [插件学习指南](PLUGIN_GUIDE.md)，本文保留分层架构的学习路径。
 
 第一阶段的 [README.md](README.md) 原样保留，作为旧实现的学习记录。本文件面向已经读懂旧版 Mini 的你：继续沿着消息主线，学习 AstrBot 怎样把注册、匹配、执行、模型请求和资源清理分开。
@@ -83,16 +85,20 @@ flowchart TD
     B --> C[EventBus 创建任务]
     C --> D[按 UMO 获取会话锁]
     D --> E[WakingCheckStage 匹配处理器]
-    E --> F[ProcessStage]
+    E --> N[白名单 → 会话状态 → 限流 → 内容安全 → 预处理]
+    N --> F[ProcessStage]
     F --> G[StarRequestSubStage]
     F --> H[AgentRequestSubStage]
     G -->|ProviderRequest| H
     G -->|MessageEventResult| I[ResultDecorateStage]
-    H --> J[ToolLoopAgentRunner]
+    H --> O[InternalAgentSubStage]
+    H --> P[ThirdPartyAgentSubStage 离线演示]
+    O --> J[ToolLoopAgentRunner]
     J --> K[Provider]
     J --> L[FunctionTool]
-    J --> H
-    H --> I
+    J --> O
+    O --> I
+    P --> I
     I --> M[RespondStage]
 ```
 
@@ -312,7 +318,8 @@ mini_astrbot/
 │       ├── pipeline
 │       │   ├── process_stage
 │       │   │   ├── method
-│       │   │   │   ├── agent_request.py  # AgentRequestSubStage；加载历史、运行 Agent 并保存成功会话。
+│       │   │   │   ├── agent_request.py  # AgentRequestSubStage；校验、分派并清理模型请求。
+│       │   │   │   └── agent_sub_stages/ # 内置 Agent 和第三方 Agent 演示实现。
 │       │   │   │   └── star_request.py   # StarRequestSubStage；调用插件，接收回复或模型请求。
 │       │   │   └── stage.py         # ProcessStage；协调插件处理与 Agent 请求。
 │       │   ├── respond
@@ -325,7 +332,7 @@ mini_astrbot/
 │       │   ├── context.py           # PipelineContext；向流水线提供共享配置和服务。
 │       │   ├── scheduler.py         # PipelineScheduler；驱动阶段，每次 yield 后递归执行下游。
 │       │   ├── stage.py             # Stage；定义阶段接口、注册表和注册装饰器。
-│       │   └── stage_order.py       # 无类；声明四个顶层阶段的执行顺序。
+│       │   └── stage_order.py       # 无类；声明九个顶层阶段的执行顺序。
 │       ├── platform
 │       │   ├── sources
 │       │   │   ├── terminal
@@ -420,7 +427,7 @@ macOS / Linux 把解释器路径换成 `mini_astrbot/.venv/bin/python`。浏览�
   → Flask 请求线程
   → asyncio.run_coroutine_threadsafe(WebAdapter.submit(...), 主事件循环)
   → WebMessageEvent → Platform.commit_event() → 共享队列
-  → EventBus 会话锁 → 原有四阶段流水线
+  → EventBus 会话锁 → 九个顶层阶段组成的流水线
   → WebMessageEvent.send() 发布每次回复
   → 总线设置 completed，适配器发布完成通知
   → 浏览器 GET /api/updates 增量读取并显示

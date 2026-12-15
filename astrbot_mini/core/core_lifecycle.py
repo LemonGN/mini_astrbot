@@ -61,7 +61,7 @@ class AstrBotCoreLifecycle:
         conversation_manager: 插件和 Agent 共用的内存历史管理器。
         provider_manager: 所选模型服务的创建、获取和关闭入口。
         plugin_manager: 插件实例、命令与处理器元数据的管理器。
-        scheduler: 已初始化的四阶段流水线。
+        scheduler: 已初始化的九阶段流水线。
         event_bus: 消费队列并创建事件执行任务的总线。
         platform_manager: 管理当前选定的终端或网页输入适配器。
         _tasks: 【第二阶段新增】受本对象监管的平台与总线任务。
@@ -88,7 +88,8 @@ class AstrBotCoreLifecycle:
         # 只创建一个会话服务，再把它传给插件 Context 与 PipelineContext；传递引用不会复制历史。
         self.conversation_manager = ConversationManager()
         self.provider_manager = ProviderManager(config)
-        await self.provider_manager.initialize()
+        if config.agent_runner_type == "local":
+            await self.provider_manager.initialize()
         # Context 面向插件暴露较小的服务集合；插件通过它使用历史服务，不自行创建管理器。
         # 例如 /reset 需要使用插件管理器
         self.plugin_manager = PluginManager(Context(self.conversation_manager))
@@ -96,10 +97,12 @@ class AstrBotCoreLifecycle:
         # runner 和 context 是本方法的局部变量，最终经 scheduler.ctx 保持可达。
         # Runner 引用 ProviderManager 已创建的同一个 Provider，不再次初始化模型客户端。
         # 【第三次调整】将插件工具注册表接入原有 Agent 工具循环，复用同一个 Provider。
-        runner = ToolLoopAgentRunner(
-            self.provider_manager.get_provider(),
-            plugin_tools=self.plugin_manager.llm_tools,
-        )
+        runner = None
+        if config.agent_runner_type == "local":
+            runner = ToolLoopAgentRunner(
+                self.provider_manager.get_provider(),
+                plugin_tools=self.plugin_manager.llm_tools,
+            )
         context = PipelineContext(
             config, self.plugin_manager, self.conversation_manager, runner
         )

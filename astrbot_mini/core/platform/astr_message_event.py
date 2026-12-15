@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from pprint import pformat
 from typing import Any
@@ -14,6 +15,8 @@ from ..message.message_event_result import MessageEventResult
 from ..provider.entities import ProviderRequest
 from .astrbot_message import AstrBotMessage
 from .message_type import MessageType
+
+pipeline_logger = logging.getLogger("astrbot_mini.core.pipeline")
 
 
 @dataclass
@@ -28,6 +31,7 @@ class AstrMessageEvent:
         error: 消息失败原因，等待完成的终端会检查此字段。
         completed: 每条消息独立的异步完成通知，由总线任务回调置位。
         extras: 【第二阶段新增】阶段之间交接处理器列表、模型请求的数据字典。
+        stage_trace: 实际进入的阶段名称，按执行顺序保留重复项。
     """
 
     # 持有输入消息对象的引用，不是继承 AstrBotMessage；后续阶段共享的正是这个对象。
@@ -42,6 +46,17 @@ class AstrMessageEvent:
     extras: dict[str, Any] = field(default_factory=dict, repr=False)
     # 【第三次调整】事件增加由框架分配的权限角色，供权限过滤器使用。
     role: str = "member"
+    stage_trace: list[str] = field(default_factory=list, init=False, repr=False)
+
+    def record_stage(self, name: str) -> None:
+        """在阶段入口记录一次执行。
+
+        Args:
+            name: 实际进入的阶段类名。
+        """
+        # 轨迹属于单个事件，跨会话并发或同一事件多次进入同一阶段时都能准确记录。
+        self.stage_trace.append(name)
+        pipeline_logger.info("[pipeline] %s", name)
 
     def __repr__(self) -> str:
         """展示输入消息及当前处理状态。

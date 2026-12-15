@@ -48,6 +48,8 @@ class WebMessageEvent(AstrMessageEvent):
         if kind == "completed":
             update["error"] = self.error
             update["stopped"] = self.is_stopped()
+            # 完成通知发布时流水线已退出，复制轨迹供 Flask 线程读取。
+            update["stages"] = self.stage_trace.copy()
         with self.update_lock:
             self.updates.append(update)
 

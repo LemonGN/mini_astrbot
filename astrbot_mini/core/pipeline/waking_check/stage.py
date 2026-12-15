@@ -17,6 +17,14 @@ class WakingCheckStage(Stage[None]):
     async def process(self, event: AstrMessageEvent) -> None:
         """检查过滤条件，此阶段不执行插件方法。
 
+        伪代码：
+            修剪输入 → 空消息停止 → 标记管理员
+            逐个筛选入站处理器 → 先匹配命令路径，再检查其他过滤条件与权限
+                过滤或参数解析出错 → 保存错误给 ProcessStage → 返回
+                命中 → 记录处理器和这一个处理器解析出的参数
+            将命中列表和参数表交给后续阶段
+            若输入恰好是指令组名 → 检查父组权限 → 保存子命令帮助
+
         Args:
             event: 输入事件，也用于向后续阶段交接各处理器的参数。
         """

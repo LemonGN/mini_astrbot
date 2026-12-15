@@ -295,6 +295,11 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [item["type"] for item in updates], ["queued", "reply", "completed"]
         )
+        self.assertEqual(updates[-1]["stages"][0], "WakingCheckStage")
+        self.assertEqual(
+            updates[-1]["stages"][-3:],
+            ["StarRequestSubStage", "ResultDecorateStage", "RespondStage"],
+        )
         response = await self.client.get(
             "/api/updates", params={"client_id": "browser", "after": len(updates)}
         )

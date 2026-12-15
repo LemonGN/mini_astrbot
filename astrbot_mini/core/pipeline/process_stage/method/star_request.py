@@ -25,6 +25,16 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
     ) -> AsyncGenerator[ProviderRequest | None, None]:
         """调用匹配的绑定方法，逐个交出插件结果或模型请求。
 
+        伪代码：
+            依优先级遍历命中的处理器 → 读取各自的参数 → 调用绑定方法
+            若是协程 → 等待完成 → 收集结果 → yield 控制信号
+            若是异步生成器 → 逐次读取插件产出
+                回复对象 → 写入 event.result → yield 控制信号
+                模型请求 → 清掉上一条回复 → yield 请求对象给 ProcessStage
+                None → 使用插件已设置的结果 → yield 控制信号
+            异常时准备错误回复 → yield 控制信号
+            每个处理器结束或中断时清理 event.result
+
         Args:
             event: extras 中保存了待执行处理器元数据的事件。
 
@@ -35,6 +45,7 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
             TypeError: 插件产出的对象既不是 MessageEventResult，也不是 ProviderRequest。
         """
 
+        event.record_stage(type(self).__name__)
         logger.debug("[starRequestSubStage_check] Received event:\n%s", event)
 
         for metadata in event.get_extra(

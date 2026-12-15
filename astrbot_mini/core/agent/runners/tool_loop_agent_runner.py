@@ -53,6 +53,14 @@ class ToolLoopAgentRunner:
     ) -> LLMResponse:
         """在本轮历史副本上追加完整的模型与工具往返，直到得到最终文本。
 
+        伪代码：
+            合并内置工具和插件工具
+            在允许的步数内重复：
+                向 Provider 发送当前消息和工具定义 → 保存 assistant 消息
+                若没有工具请求 → 返回最终回复
+                逐个调用工具 → 将结果或错误按调用 ID 写回消息
+            到达步数上限 → 追加并返回上限提示
+
         Args:
             messages: 已有历史加当前 user 消息，会被原地追加 assistant 与 tool 消息。
             max_steps: 最多请求模型的次数，包含整理工具结果生成最终回答的那次请求。

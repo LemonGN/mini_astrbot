@@ -1,4 +1,11 @@
-# Mini AstrBot：可运行的原理学习版
+# Mini AstrBot 2.0：可运行的原理学习版
+
+**2.0 补齐 AstrBot 的 13 个具体 Stage**。先看[执行顺序、配置和断点实验](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。启动网页后，在「消息时间线」的完成记录里展开「阶段轨迹」，也可以在终端日志中逐行看 `[pipeline]`。输入 `/helloworld` 看多条回复，输入 `/ask calc 12 + 30` 看插件怎样交给内置 Agent。
+
+```powershell
+python -X utf8 main.py --platform terminal --demo  # 在 mini_astrbot 目录执行
+python main.py --version
+```
 
 > **插件开发从 [插件学习指南](PLUGIN_GUIDE.md) 开始。** 当前已支持类型化命令参数、别名与嵌套指令组、权限/消息类型/正则/自定义过滤器、优先级、配置文件、常用生命周期与模型钩子、插件 LLM 工具。三个新例子位于 `data/plugins/commands_lab`、`events_lab`、`llm_lab`。
 >
@@ -80,7 +87,7 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 在配置好环境变量的同一个 PowerShell 窗口中启动：
 
 ```powershell
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py
+& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal
 ```
 
 默认选择 DeepSeek，也可以显式添加 `--provider deepseek`。缺少密钥或 SDK 时会提示配置错误，不会悄悄切换到模拟模型。真实聊天会向 DeepSeek 发送当前会话消息并使用账号的 API 额度。
@@ -120,7 +127,7 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 先看清运行链路时，可以运行自动演示，无需密钥或 SDK：
 
 ```powershell
-python -X utf8 mini_astrbot/main.py --demo
+python -X utf8 mini_astrbot/main.py --platform terminal --demo
 ```
 
 `--demo` 默认使用模拟 Provider，自动演示命令、普通对话、历史上下文、计算工具、除零、清空历史、未知命令、空消息和退出，不会调用真实 API。
@@ -128,7 +135,7 @@ python -X utf8 mini_astrbot/main.py --demo
 也可以自己输入消息：
 
 ```powershell
-python -X utf8 mini_astrbot/main.py --provider mock
+python -X utf8 mini_astrbot/main.py --platform terminal --provider mock
 ```
 
 模拟 Provider 使用确定性规则；输入 `calc 12 + 30` 或 `计算 -3.5 * 2` 会触发计算工具，普通文本会被复述。真实 DeepSeek 模式则由模型理解自然语言并决定是否调用工具。

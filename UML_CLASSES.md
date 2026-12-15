@@ -285,8 +285,13 @@ classDiagram
     AstrMessageEvent <|-- TerminalMessageEvent : 继承消息状态并重写 send
     AstrMessageEvent --> "1" AstrBotMessage : message_obj 引用收到的消息
     AstrMessageEvent --> "0..1" MessageEventResult : result 引用当前待发送回复
-    PipelineScheduler *-- "4" Stage : stages 保存四个顶层阶段并负责初始化
+    PipelineScheduler *-- "9" Stage : stages 保存九个顶层阶段并负责初始化
     Stage <|-- WakingCheckStage : 实现唤醒与处理器匹配
+    Stage <|-- WhitelistCheckStage : 检查会话白名单
+    Stage <|-- SessionStatusCheckStage : 检查会话状态
+    Stage <|-- RateLimitStage : 按会话限流
+    Stage <|-- ContentSafetyCheckStage : 检查输入关键词
+    Stage <|-- PreProcessStage : 规范文本换行
     Stage <|-- ProcessStage : 实现插件与 Agent 请求分流
     Stage <|-- ResultDecorateStage : 实现结果装饰
     Stage <|-- RespondStage : 实现平台发送
@@ -295,7 +300,7 @@ classDiagram
     ResultDecorateStage ..> MessageEventResult : 调用装饰钩子后添加机器人前缀
     RespondStage ..> AstrMessageEvent : 调用具体平台的 send 并触发发送后钩子
 ```
-顶层执行顺序仍为 `WakingCheckStage → ProcessStage → ResultDecorateStage → RespondStage`，但阶段之间没有“前一个阶段持有下一个阶段”的成员关系。`PipelineScheduler` 统一驱动它们，每次生成器 `yield` 后执行一次下游，再恢复上游。
+顶层执行顺序见 [九个顶层阶段](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。`PipelineScheduler` 统一驱动这些实例，每次生成器 `yield` 后执行一次下游，再恢复上游。
 
 `AstrBotMessage` 描述收到什么，`AstrMessageEvent` 记录怎样处理，`MessageEventResult` 保存等待发送的结果。三者没有相互继承。`completed` 表示处理结束，`stopped` 表示停止继续传播；先回复后停止时，已经发送的内容仍然有效。
 
@@ -421,7 +426,9 @@ classDiagram
     StarRequestSubStage ..> StarHandlerMetadata : 读取 handler 并传入 event 与解析参数
     StarRequestSubStage ..> ProviderRequest : 将插件产出的请求交回外层
     ProcessStage ..> ProviderRequest : 识别插件请求或为普通聊天创建请求
-    AgentRequestSubStage ..> ProviderRequest : 读取提示词、上下文和系统指令
+    AgentRequestSubStage ..> ProviderRequest : 验证待分派的请求
+    AgentRequestSubStage o-- InternalAgentSubStage : 本地工具循环和会话历史
+    AgentRequestSubStage o-- ThirdPartyAgentSubStage : 请求委托演示
 ```
 插件注册与调用分为几个明确职责：
 
@@ -431,7 +438,7 @@ classDiagram
 4. `WakingCheckStage` 匹配消息并把参数按处理器完整名称分开保存。`StarRequestSubStage` 调用的是 `handler(event, **params)`，绑定方法已经包含 `self`，无需再次传入。
 5. `ProcessStage` 根据插件产出的 `MessageEventResult` 或 `ProviderRequest` 决定后续路径。只做标注、不准备回复的监听器不会阻止普通聊天继续进入模型。
 
-两个子阶段都继承 `Stage`，但不在四个顶层 `scheduler.stages` 中。`ProcessStage.process()`、`StarRequestSubStage.process()` 和 `AgentRequestSubStage.process()` 都是异步生成器。
+四个子阶段都继承 `Stage`，由其上层阶段持有并驱动。它们的 `process()` 都是异步生成器。初始化时 `AgentRequestSubStage` 按配置持有两个实现中的一个。
 
 `PluginManager.call_event()` 按注册顺序分发对应类型的协程钩子；注册表已按 `extras_configs["priority"]` 从高到低排列。消息处理器带过滤器，普通钩子的 `event_filters` 可以为空，不能将所有处理器的过滤器数量都标成至少一个。
 
@@ -569,7 +576,7 @@ classDiagram
 classDiagram
     direction TB
 
-    class AgentRequestSubStage {
+    class InternalAgentSubStage {
         +ctx : PipelineContext
         +process(event)
     }
@@ -661,14 +668,14 @@ classDiagram
         +terminate()
     }
 
-    AgentRequestSubStage --> PipelineContext : 通过继承的 ctx 访问共享服务
+    InternalAgentSubStage --> PipelineContext : 通过继承的 ctx 访问共享服务
     PipelineContext --> ConversationManager : conversation_manager 保存历史服务引用
     PipelineContext --> ToolLoopAgentRunner : agent_runner 保存执行器引用
     PipelineContext --> PluginManager : plugin_manager 提供钩子分发入口
-    AgentRequestSubStage ..> ProviderRequest : 补齐上下文并读取请求参数
-    AgentRequestSubStage ..> PluginManager : 在请求前与最终响应后调用 call_event
-    AgentRequestSubStage ..> ConversationManager : 读取历史副本并在成功后保存
-    AgentRequestSubStage ..> ToolLoopAgentRunner : 调用 run 得到最终响应
+    InternalAgentSubStage ..> ProviderRequest : 补齐上下文并读取请求参数
+    InternalAgentSubStage ..> PluginManager : 在请求前与最终响应后调用 call_event
+    InternalAgentSubStage ..> ConversationManager : 读取历史副本并在成功后保存
+    InternalAgentSubStage ..> ToolLoopAgentRunner : 调用 run 得到最终响应
     ToolLoopAgentRunner --> Provider : provider 使用统一模型接口
     Provider <|-- DeepSeekProvider : 通过 SDK 实现真实请求
     Provider <|-- MockProvider : 通过固定规则生成离线响应
@@ -691,7 +698,7 @@ classDiagram
 
 `FunctionTool.from_handler()` 是类方法，根据插件绑定方法的注解和文档生成工具定义。`takes_event=True` 时，Runner 向工具注入当前事件；内置计算工具直接接收模型给出的参数。
 
-`current_event` 是 [agent/tool.py](astrbot_mini/core/agent/tool.py) 中的模块级 `ContextVar`，不是 Runner 或插件的成员。`AgentRequestSubStage` 在调用 Runner 前设置它，并在 `finally` 中恢复，使并发会话不会串用事件。
+`current_event` 是 [agent/tool.py](astrbot_mini/core/agent/tool.py) 中的模块级 `ContextVar`。`InternalAgentSubStage` 在调用 Runner 前设置它，并在 `finally` 中恢复，使并发会话不会串用事件。
 
 `plugin_tools` 引用管理器原地维护的列表；每轮运行时生成的合并工具索引是局部变量，不是额外的 Runner 成员。`messages` 也属于单轮调用参数，会话历史仍由 `ConversationManager` 保存。
 
@@ -987,7 +994,7 @@ WebUI 的两类数据来源不同：
 
 `WebAdapter` 没有 `plugin_manager` 或 `config` 持久成员，构造参数仅用于生成快照。快照不包含插件配置值或模型密钥，也不是完整插件对象或插件配置的副本。
 
-`receive()` 在 Flask 请求线程运行，用 `asyncio.run_coroutine_threadsafe()` 把 `submit()` 交回已有的主事件循环。网页消息仍进入原来的共享队列、EventBus 和四阶段流水线，未建立另一套插件执行器。
+`receive()` 在 Flask 请求线程运行，用 `asyncio.run_coroutine_threadsafe()` 把 `submit()` 交回已有的主事件循环。网页消息经共享队列和 EventBus 进入九阶段流水线，完成通知携带这条消息的阶段轨迹。
 
 `threading.Lock` 保护 HTTP 线程与事件循环共享的更新列表；EventBus 中的 `asyncio.Lock` 按会话串行化整条消息。这两种锁的职责不同，不能混用。
 

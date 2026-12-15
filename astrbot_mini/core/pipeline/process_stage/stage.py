@@ -32,7 +32,7 @@ class ProcessStage(Stage[None]):
         """
         # 先由 Stage 保存 ctx；两个子阶段也注入同一个上下文，不另建管理器。
         await super().initialize(ctx)
-        # 【第二阶段新增】子阶段归 ProcessStage 持有，不加入调度器的四个顶层阶段列表。
+        # 两个直接子阶段由 ProcessStage 持有，Agent 请求子阶段再负责选择具体实现。
         self.star_request_sub_stage = StarRequestSubStage()
         self.agent_sub_stage = AgentRequestSubStage()
         await self.star_request_sub_stage.initialize(ctx)
@@ -40,6 +40,15 @@ class ProcessStage(Stage[None]):
 
     async def process(self, event: AstrMessageEvent) -> AsyncGenerator[None, None]:
         """选择插件、未知命令或普通聊天路径，并把结果交给下游发送。
+
+        伪代码：
+            若唤醒阶段留下过滤错误 → 准备错误回复 → yield → 停止
+            若有匹配插件 → 逐个消费插件产出
+                插件产出 ProviderRequest → 交给 Agent → 每次有回复时 yield
+                其他产出 → yield 让调度器处理当前插件结果
+            若插件已处理或消息已停止 → 返回
+            若是未知命令 → 准备提示 → yield → 返回
+            使用普通文本构造 ProviderRequest → 交给 Agent → 有回复时 yield
 
         Args:
             event: 已经经过唤醒匹配的事件。

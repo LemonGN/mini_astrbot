@@ -57,6 +57,13 @@ class PipelineScheduler:
     async def execute(self, event: AstrMessageEvent, from_stage: int = 0) -> None:
         """执行指定阶段及其下游，在每次 yield 后先运行下游再恢复生成器。
 
+        伪代码：
+            若已停止或越过末尾 → 返回
+            记录这次进入的阶段 → 调用 process
+            若是协程 → 等待完成 → 未停止时递归进入下一阶段
+            若是异步生成器 → 每次 yield 后递归执行下游 → 返回本层恢复生成器
+            停止、异常或取消 → 关闭仍暂停的生成器，执行其中的 finally
+
         Args:
             event: 所有递归分支共享的同一事件对象。
             from_stage: 本次递归要开始处理的阶段下标，外部调用通常使用默认值。
@@ -70,7 +77,7 @@ class PipelineScheduler:
         if from_stage >= len(self.stages) or event.is_stopped():
             return
         stage = self.stages[from_stage]
-        logger.info("[pipeline] %s", type(stage).__name__)
+        event.record_stage(type(stage).__name__)
         # 调用方法只得到协程或异步生成器对象，此时尚未执行它的函数体。
         operation = stage.process(event)
         if isinstance(operation, AsyncGenerator):

@@ -2,7 +2,7 @@
 
 本文按当前 `mini_astrbot` 源码梳理消息的进入、分支、产出、恢复和结束过程。它是一份 Mini 的学习文档；原版 AstrBot 的具体实现应另行对照。
 
-如果主要想理解 `yield / return`，建议先读 [语法边界](#2-先分清调用awaityieldreturn)、[调度器递归](#5-四个顶层阶段与真正的递归)、[各层产出](#9-yield-在哪一层携带数据) 和 [完整例子](#12-用当前插件逐步走几条完整路径)，再按需要查阅其他部分。
+如果主要想理解 `yield / return`，建议先读 [语法边界](#2-先分清调用awaityieldreturn)、[调度器递归](#5-九个顶层阶段与真正的递归)、[各层产出](#9-yield-在哪一层携带数据) 和 [完整例子](#12-用当前插件逐步走几条完整路径)，再按需要查阅其他部分。
 
 阅读时先记住三件事：
 
@@ -22,11 +22,11 @@
 | 共享消息状态与结果接口 | [astr_message_event.py](astrbot_mini/core/platform/astr_message_event.py)、[message_event_result.py](astrbot_mini/core/message/message_event_result.py) |
 | 装饰器声明、命令参数、指令组 | [filter.py](astrbot_mini/core/star/filter.py) |
 | 插件加载、处理器注册与优先级、协程钩子 | [star_manager.py](astrbot_mini/core/star/star_manager.py)、[star_handler.py](astrbot_mini/core/star/star_handler.py) |
-| 四个顶层阶段与递归调度 | [stage_order.py](astrbot_mini/core/pipeline/stage_order.py)、[scheduler.py](astrbot_mini/core/pipeline/scheduler.py) |
+| 九个顶层阶段与递归调度 | [stage_order.py](astrbot_mini/core/pipeline/stage_order.py)、[scheduler.py](astrbot_mini/core/pipeline/scheduler.py) |
 | 匹配处理器、解析参数、组帮助 | [waking_check/stage.py](astrbot_mini/core/pipeline/waking_check/stage.py) |
 | 插件、未知命令、默认聊天的分流 | [process_stage/stage.py](astrbot_mini/core/pipeline/process_stage/stage.py) |
 | 调用插件并接收它的产出 | [star_request.py](astrbot_mini/core/pipeline/process_stage/method/star_request.py) |
-| 历史、模型钩子、Agent 调用 | [agent_request.py](astrbot_mini/core/pipeline/process_stage/method/agent_request.py) |
+| Agent 分派、历史和模型钩子 | [agent_request.py](astrbot_mini/core/pipeline/process_stage/method/agent_request.py)、[internal.py](astrbot_mini/core/pipeline/process_stage/method/agent_sub_stages/internal.py) |
 | 模型与工具循环、事件注入 | [tool_loop_agent_runner.py](astrbot_mini/core/agent/runners/tool_loop_agent_runner.py)、[agent/tool.py](astrbot_mini/core/agent/tool.py) |
 | 装饰与实际发送 | [result_decorate/stage.py](astrbot_mini/core/pipeline/result_decorate/stage.py)、[respond/stage.py](astrbot_mini/core/pipeline/respond/stage.py) |
 
@@ -78,7 +78,7 @@ InitialLoader 创建生命周期对象
         → await 当前插件.initialize()
         → 所有插件加载完后，按 priority 从高到低排列处理器
     → 创建 Runner，连接插件工具注册表
-    → 初始化四个流水线阶段
+    → 初始化九个流水线阶段
     → 创建事件总线，初始化平台适配器
     → call_event(OnAstrBotLoadedEvent)
     → initialize() 完成
@@ -126,16 +126,55 @@ dispatch() 从队列取出 event
 
 终端适配器每提交一条消息就等待 `event.completed`；WebUI 提交成功后可以先返回，回复和完成状态通过通知流持续提供。
 
-## 5. 四个顶层阶段与真正的递归
+## 5. 九个顶层阶段与真正的递归
 
 | 下标 | 阶段 | 主要职责 | 方法类型 |
 | --- | --- | --- | --- |
 | 0 | `WakingCheckStage` | 规范输入、分配角色、选择处理器、解析参数 | 普通协程 |
-| 1 | `ProcessStage` | 执行插件，或进入未知命令、默认聊天分支 | 异步生成器 |
-| 2 | `ResultDecorateStage` | 执行装饰钩子、添加机器人名称 | 普通协程 |
-| 3 | `RespondStage` | 调用平台发送，执行发送后钩子 | 普通协程 |
+| 1 | `WhitelistCheckStage` | 检查会话键或群 ID 是否在允许名单内 | 普通协程 |
+| 2 | `SessionStatusCheckStage` | 根据会话键停止被禁用的会话 | 普通协程 |
+| 3 | `RateLimitStage` | 用每会话的滑动窗口限流，可等待下一个名额或丢弃 | 普通协程 |
+| 4 | `ContentSafetyCheckStage` | 检查输入文本是否包含禁用词 | 普通协程 |
+| 5 | `PreProcessStage` | 将正文换行统一成 LF | 普通协程 |
+| 6 | `ProcessStage` | 执行插件，或进入未知命令、默认聊天分支 | 异步生成器 |
+| 7 | `ResultDecorateStage` | 执行装饰钩子、添加机器人名称 | 普通协程 |
+| 8 | `RespondStage` | 调用平台发送，执行发送后钩子 | 普通协程 |
 
-`StarRequestSubStage` 和 `AgentRequestSubStage` 由 `ProcessStage` 持有，不是额外的顶层阶段。
+```text
+ProcessStage
+├── StarRequestSubStage        执行插件，交出回复或 ProviderRequest
+└── AgentRequestSubStage       校验、分派并在退出时清理请求
+    ├── InternalAgentSubStage  本地工具循环、Provider 调用和会话历史
+    └── ThirdPartyAgentSubStage 委托独立 Agent，使用离线 Runner 演示
+```
+
+这 13 个类按具体类名去重。每条消息记录实际进入阶段的顺序，重复进入会留下重复项。以 `/helloworld` 为例，两个 Agent 实现都不会出现在轨迹中，最后两个顶层阶段各出现三次。启用了关键词检查并命中时，轨迹在 `ContentSafetyCheckStage` 结束，插件和 Agent 不会收到该事件。
+
+### 阶段设置与实验
+
+启动前在同一个终端设置环境变量。会话键可以用 `/sid` 查看，终端默认是 `terminal:FriendMessage:local`，网页第一个会话是 `web:FriendMessage:S1`。
+
+| 环境变量 | 默认值 | 行为 |
+| --- | --- | --- |
+| `MINI_SESSION_ALLOWLIST` | 空 | 逗号分隔的完整会话键或群 ID。填写后仅放行命中的会话或群。 |
+| `MINI_DISABLED_SESSIONS` | 空 | 逗号分隔的完整会话键，同时禁用该会话的命令和聊天。 |
+| `MINI_RATE_LIMIT_COUNT` | `0` | 每个会话在滑动窗口内可通过的消息数，`0` 关闭。 |
+| `MINI_RATE_LIMIT_SECONDS` | `10` | 滑动窗口长度，单位为秒。 |
+| `MINI_RATE_LIMIT_STRATEGY` | `discard` | `discard` 停止传播，`stall` 异步等待。等待时其他会话可继续处理。 |
+| `MINI_BLOCKED_KEYWORDS` | 空 | 逗号分隔的字面关键词，忽略大小写。命中后停止传播。 |
+| `MINI_AGENT_RUNNER` | `local` | `local` 选择内置 Agent，`third-party-demo` 运行第三方分支的离线演示。 |
+
+在 `mini_astrbot` 目录用 PowerShell 运行第三方分支实验：
+
+```powershell
+$env:MINI_AGENT_RUNNER = "third-party-demo"
+python -X utf8 main.py --platform terminal
+# 输入 hello 或 /ask hello，观察 AgentRequestSubStage → ThirdPartyAgentSubStage
+# 退出后清除此设置，下一次启动将使用内置 Agent
+Remove-Item Env:MINI_AGENT_RUNNER
+```
+
+在 bash 或 zsh 中也可以用 `MINI_AGENT_RUNNER=third-party-demo python3 -X utf8 main.py --platform terminal` 临时设置。这个分支通过演示 Runner 生成确定性文本，仍会触发请求与响应钩子。它仅在本进程内处理本轮提示词，无需模型密钥。预处理按 Mini 的纯文本能力实现，原版的媒体路径映射与语音转写可对照上游源码学习。
 
 调度器的核心白话伪代码：
 
@@ -159,19 +198,19 @@ execute(event, 阶段下标):
         await execute(event, 下一个阶段)
 ```
 
-例如执行到下标 1，`ProcessStage` 产出一次后：
+例如执行到下标 6，`ProcessStage` 产出一次后：
 
 ```text
-execute(event, 1) 中的 async for 收到一次产出
-    → await execute(event, 2)：装饰
-        → await execute(event, 3)：发送
-            → await execute(event, 4)：超过阶段数量，return
+execute(event, 6) 中的 async for 收到一次产出
+    → await execute(event, 7)：装饰
+        → await execute(event, 8)：发送
+            → await execute(event, 9)：超过阶段数量，return
         ← 返回
     ← 返回
     → 再向当前 ProcessStage 生成器索取下一次产出
 ```
 
-因此，一次 `yield` 对应一次下游执行机会。多次回复会多次经过阶段 2、3，不会每次都重跑阶段 0、1。一次下游调用返回后才取下一项，递归层数不会随回复条数无限增长。
+因此，一次 `yield` 对应一次下游执行机会。多次回复会多次经过阶段 7、8。一次下游调用返回后才取下一项，递归层数不会随回复条数无限增长。
 
 普通协程阶段和生成器阶段的 `return`，对调度器的影响也不同：
 
@@ -372,7 +411,7 @@ sequenceDiagram
     Note over S: event.result = 回复
     S-->>P: yield None
     P-->>Q: yield None
-    Q->>D: 递归执行阶段 2、3
+    Q->>D: 递归执行阶段 7、8
     D-->>Q: 下游完成，逐层返回
     Q->>P: 索取下一项
     P->>S: 索取下一项
@@ -383,7 +422,7 @@ sequenceDiagram
 
 ## 10. Agent 与工具：模型请求如何返回插件
 
-### 10.1 AgentRequest 的顺序
+### 10.1 AgentRequest 与内置 Agent 的顺序
 
 ```text
 读取 event.extras["provider_request"]
@@ -458,7 +497,7 @@ finally:
 
 ## 11. 装饰、发送，再恢复插件
 
-结果存在时，阶段 2、3 依次进行：
+结果存在时，阶段 7、8 依次进行：
 
 ```text
 ResultDecorateStage
@@ -650,7 +689,7 @@ async with aclosing(generator) as output:
 | 插件调用或产出中的普通异常 | StarRequest 记录日志并准备插件失败回复 |
 | `call_event` 中某个钩子的普通异常 | 记录日志，继续后续钩子，除非停止标志使其结束 |
 | 单个工具未知、参数错误或普通异常 | Runner 生成 tool 错误结果交给模型，循环可继续 |
-| Runner 抛出的 RuntimeError | AgentRequest 准备错误回复，不提交本轮工作历史 |
+| 本地 Runner 抛出的 RuntimeError | InternalAgentSubStage 准备错误回复，保留已保存的会话历史 |
 | 未被上述层捕获的消息处理异常 | 到达 EventBus，记录到 event.error |
 | 取消 | 向外传播，触发已进入的 finally 与生成器关闭 |
 

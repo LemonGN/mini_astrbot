@@ -14,6 +14,16 @@ from importlib import import_module
 
 def ensure_builtin_stages_registered() -> None:
     """【第二阶段新增】导入所有内置阶段模块，触发类注册装饰器。"""
-    for module in ("waking_check", "process_stage", "result_decorate", "respond"):
+    for module in (
+        "waking_check",
+        "whitelist_check",
+        "session_status_check",
+        "rate_limit_check",
+        "content_safety_check",
+        "preprocess_stage",
+        "process_stage",
+        "result_decorate",
+        "respond",
+    ):
         # 首次导入会执行类定义及其 @register_stage 装饰器，注册表里增加的是类对象，不是处理结果。
         import_module(f"astrbot_mini.core.pipeline.{module}.stage")

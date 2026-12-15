@@ -1,1 +1,3 @@
-"""A standard-library-only teaching implementation of AstrBot."""
+"""An independent teaching implementation of AstrBot."""
+
+__version__ = "2.0.0"

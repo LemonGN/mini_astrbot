@@ -13,6 +13,7 @@ import asyncio
 import logging
 import sys
 
+from astrbot_mini import __version__
 from astrbot_mini.core.initial_loader import InitialLoader
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ if __name__ == "__main__":
         stream=sys.stdout,
     )
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument(
         "--demo",
         action="store_true",
@@ -33,7 +35,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--provider",
         choices=("deepseek", "mock"),
-        default="deepseek",
         help="Use DeepSeek or the offline mock",
     )
     parser.add_argument(
@@ -68,7 +69,7 @@ if __name__ == "__main__":
         )
     except KeyboardInterrupt:
         logger.info("[startup] Interrupted.")
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         # 传播到入口的 RuntimeError 在此显示，并用非零退出码通知调用方。
         # 模型请求的 RuntimeError 通常已在 AgentRequestSubStage 转成回复，不会走到这里。
         logger.error("[error] %s", exc)
