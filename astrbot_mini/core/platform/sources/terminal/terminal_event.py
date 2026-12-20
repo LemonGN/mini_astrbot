@@ -15,4 +15,4 @@ class TerminalMessageEvent(AstrMessageEvent):
             result: 通常已由结果装饰阶段添加机器人名称前缀的回复。
         """
         # 保留异步接口以便 RespondStage 统一 await；这里本身没有网络等待。
-        print(f"bot> {result.text}")
+        print(f"bot> {result.get_plain_text(with_other_comps_mark=True)}")

@@ -18,6 +18,7 @@ from openai import (
     RateLimitError,
 )
 
+from ...agent.message import Message
 from ...agent.tool import FunctionTool
 from ...config import AstrBotConfig
 from ..entities import LLMResponse, ToolCall
@@ -46,7 +47,7 @@ class DeepSeekProvider(Provider):
         )
 
     async def text_chat(
-        self, messages: list[dict[str, Any]], tools: list[FunctionTool]
+        self, messages: list[Message] | list[dict[str, Any]], tools: list[FunctionTool]
     ) -> LLMResponse:
         """发起一次请求，并保留文本、所有工具请求和续传字段。
 
@@ -60,12 +61,15 @@ class DeepSeekProvider(Provider):
         Raises:
             RuntimeError: 网络或 API 请求失败，或响应缺失、截断、为空、工具格式无效。
         """
-        # 这里新建请求列表并临时添加 system，不向已保存的会话历史反复追加系统消息。
+        history = [
+            item.to_dict() if isinstance(item, Message) else item for item in messages
+        ]
+        # Prepend the provider's system prompt for this SDK request only.
         request: dict[str, Any] = {
             "model": self.config.deepseek_model,
             "messages": [
-                {"role": "system", "content": self.config.system_prompt},
-                *messages,
+                {"role": "system", "content": self.config.system_prompt},   # ！！！！ 注意：  发消息时，是 prompt + Message ！！！！
+                *history,
             ],
             "stream": False,
             # 沿用第一阶段的非流式思考模式设置；它不是本次注释工作新增的运行配置。

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pprint import pformat
 from typing import Any
 
+from ..message.components import BaseMessageComponent
 from ..message.message_event_result import MessageEventResult
 from ..provider.entities import ProviderRequest
 from .astrbot_message import AstrBotMessage
@@ -31,7 +32,11 @@ class AstrMessageEvent:
         error: 消息失败原因，等待完成的终端会检查此字段。
         completed: 每条消息独立的异步完成通知，由总线任务回调置位。
         extras: 【第二阶段新增】阶段之间交接处理器列表、模型请求的数据字典。
-        stage_trace: 实际进入的阶段名称，按执行顺序保留重复项。
+            # CommandFilter 解析出来的参数会临时放在 event.extras["parameters"] 里边， 可以供 Wakeing阶段读取
+            # extras[activated_handlers] 存放Waking阶段通过匹配的 handler
+            # extras[handlers_parsed_params] 存放一个字典 <handler名字, 参数>
+        role: admin / member
+        stage_trace: 【第四次调整】实际进入的阶段名称，按执行顺序保留重复项。
     """
 
     # 持有输入消息对象的引用，不是继承 AstrBotMessage；后续阶段共享的正是这个对象。
@@ -46,6 +51,7 @@ class AstrMessageEvent:
     extras: dict[str, Any] = field(default_factory=dict, repr=False)
     # 【第三次调整】事件增加由框架分配的权限角色，供权限过滤器使用。
     role: str = "member"
+    # 【第四次调整】每条消息持有自己的阶段轨迹。
     stage_trace: list[str] = field(default_factory=list, init=False, repr=False)
 
     def record_stage(self, name: str) -> None:
@@ -56,7 +62,7 @@ class AstrMessageEvent:
         """
         # 轨迹属于单个事件，跨会话并发或同一事件多次进入同一阶段时都能准确记录。
         self.stage_trace.append(name)
-        pipeline_logger.info("[pipeline] %s", name)
+        pipeline_logger.info("record stage : [pipeline] %s", name)
 
     def __repr__(self) -> str:
         """展示输入消息及当前处理状态。
@@ -95,13 +101,14 @@ class AstrMessageEvent:
     @property
     def unified_msg_origin(self) -> str:  # UMO 统一信息来源标记
         """组合平台、消息类型与会话标识，供历史隔离和任务互斥共同使用。
+        同UMO消息串行处理， 不同UMO消息并行处理
 
         Returns:
             例如 terminal:FriendMessage:local 的统一来源键。
         """
         # UMO 同时作为历史键和会话锁键，包含平台、消息类别与会话；默认适配器仍模拟私聊。
         return (
-            f"{self.platform_id}:{self.message_obj.type.value}:"
+            f"{self.platform_id}:{self.message_obj.type.value}:"   # 平台id+ 消息类型（用户、群组、其他）+会话id
             f"{self.message_obj.session_id}"
         )
 
@@ -179,16 +186,27 @@ class AstrMessageEvent:
         """
         return self.message_obj.sender_id
 
-    def get_messages(self) -> list[str]:
-        """以简化消息链形式读取输入。
+    def get_messages(self) -> list[BaseMessageComponent]:
+        """Return the incoming message as ordered segments.
 
         Returns:
-            只包含当前文本的列表，Mini 未实现图片、语音等组件。
+            The underlying list of segments on the incoming message.
         """
-        return [self.message_str]
+        return self.message_obj.message
+
+    def chain_result(self, chain: list[BaseMessageComponent]) -> MessageEventResult:
+        """Build a reply from a list of segments.
+
+        Args:
+            chain: Segments to include in the reply, in display order.
+
+        Returns:
+            A new result that the pipeline can decorate and send.
+        """
+        return MessageEventResult(chain=chain)
 
     def plain_result(self, text: str) -> MessageEventResult:
-        """创建纯文本结果，不设置 event.result，也不立即发送。
+        """包装一个MessageEventResult返回
 
         Args:
             text: 准备回复的文本。
@@ -206,7 +224,7 @@ class AstrMessageEvent:
         system_prompt: str = "",
         contexts: list[dict[str, Any]] | None = None,
     ) -> ProviderRequest:
-        """创建模型请求，供插件通过 yield 交给流水线。
+        """创建模型请求(ProviderRequst)，供插件通过 yield 交给流水线。
 
         Args:
             prompt: 提交给 Agent 的用户提示词。

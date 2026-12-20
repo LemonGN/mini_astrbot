@@ -1,11 +1,13 @@
 # Mini AstrBot 2.0：可运行的原理学习版
 
-**2.0 补齐 AstrBot 的 13 个具体 Stage**。先看[执行顺序、配置和断点实验](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。启动网页后，在「消息时间线」的完成记录里展开「阶段轨迹」，也可以在终端日志中逐行看 `[pipeline]`。输入 `/helloworld` 看多条回复，输入 `/ask calc 12 + 30` 看插件怎样交给内置 Agent。
+**2.0 补齐 AstrBot 的 13 个具体 Stage**。先看[执行顺序、配置和断点实验](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。启动网页后，在「消息时间线」的完成记录里展开「阶段轨迹」，也可以在终端日志中逐行看 `[pipeline]`。输入 `/helloworld` 看多条回复，输入 `/ask 请解释加法` 看插件怎样交给内置 Agent。
 
 ```powershell
 python -X utf8 main.py --platform terminal --demo  # 在 mini_astrbot 目录执行
 python main.py --version
 ```
+
+白名单、禁用会话、禁用词、限流和 Agent 分支统一在 [data/cmd_config.json](data/cmd_config.json) 设置，修改后重启 Mini。各字段见[阶段设置与实验](EVENT_FLOW.md#阶段设置与实验)。
 
 > **插件开发从 [插件学习指南](PLUGIN_GUIDE.md) 开始。** 当前已支持类型化命令参数、别名与嵌套指令组、权限/消息类型/正则/自定义过滤器、优先级、配置文件、常用生命周期与模型钩子、插件 LLM 工具。三个新例子位于 `data/plugins/commands_lab`、`events_lab`、`llm_lab`。
 >
@@ -130,7 +132,7 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 python -X utf8 mini_astrbot/main.py --platform terminal --demo
 ```
 
-`--demo` 默认使用模拟 Provider，自动演示命令、普通对话、历史上下文、计算工具、除零、清空历史、未知命令、空消息和退出，不会调用真实 API。
+`--demo` 默认使用模拟 Provider，自动演示命令、普通对话、历史上下文、插件发起模型请求、清空历史、未知命令、空消息和退出，无需访问真实 API。
 
 也可以自己输入消息：
 
@@ -138,7 +140,7 @@ python -X utf8 mini_astrbot/main.py --platform terminal --demo
 python -X utf8 mini_astrbot/main.py --platform terminal --provider mock
 ```
 
-模拟 Provider 使用确定性规则；输入 `calc 12 + 30` 或 `计算 -3.5 * 2` 会触发计算工具，普通文本会被复述。真实 DeepSeek 模式则由模型理解自然语言并决定是否调用工具。
+模拟 Provider 会复述用户输入，并在后续回复里提及上一条消息。想观察计算工具的往返，可以使用 DeepSeek 并输入「请使用 calculate 工具计算 12 + 30」。模型返回工具调用后，Agent 才会执行。
 
 如果主动指定 `--demo --provider deepseek`，自动演示也会请求真实 API。日常学习建议先使用默认的离线演示。
 
@@ -164,7 +166,7 @@ mini_astrbot/
     └── core/
         ├── initial_loader.py           # Initialize before starting tasks / 启动任务前进行初始化
         ├── core_lifecycle.py           # Create and connect components / 创建并连接各组件
-        ├── config.py                   # Environment variables and defaults / 环境变量与默认值
+        ├── config.py                   # Core settings, defaults, and validation / 核心配置、默认值和校验
         ├── event_bus.py                # Consume the event queue / 消费事件队列
         ├── conversation_mgr.py         # Preserve conversation protocol messages / 保存会话协议消息
         ├── message/
@@ -295,19 +297,21 @@ PluginManager 扫描 data/plugins/*/main.py
 
 ```text
 ProcessStage
-  → ConversationManager.get_history()：取历史副本
-  → 添加当前 user 消息
-  → ToolLoopAgentRunner.run()
-  → DeepSeekProvider.text_chat()：使用异步 SDK 请求真实模型
-  → ConversationManager：保存更新后的会话消息
+  → Main.handle_empty_mention：普通消息在此直接结束，生成一次空的下游检查
+  → InternalAgentSubStage：创建 MainAgentSession，消费回复
+  → AgentSession.run_turn()：提供启动回合任务的响应流
+  → NativeAgentSession.execute_turn()：准备历史和 user 消息，逐轮运行 Runner.step()
+  → ToolLoopAgentRunner._native_step()：在独立任务里请求模型、执行工具或保存最终回复
+  → NativeAgentSession._finish_turn()：把最终响应交还流水线
   → 设置结果 → 装饰 → 发送
+  → ProcessStage 耗尽后，顺序进入一次装饰和发送，已清空的结果不会再次发送
 ```
 
 计算请求：
 
 ```text
 输入“请调用 calculate 工具计算 12 + 30”
-  → 第一次调用 Provider：模型返回 calculate 工具请求
+  → 第一次调用 Provider：模型返回 calculate 工具请求，若同时有正文先发送正文
   → Agent 执行计算工具：得到 42
   → 将工具请求和工具结果加入本次请求的消息列表
   → 第二次调用 Provider：读取工具结果，得到最终文本
@@ -328,7 +332,7 @@ Provider 负责请求模型并转换响应，Agent 负责执行工具和继续�
 
 重点观察三种消息：`user` 是用户输入，带 `tool_calls` 的 `assistant` 是模型的工具请求，带 `tool_call_id` 的 `tool` 是对应工具结果。模型响应可能一次包含多个工具请求，Agent 会逐个执行并回传结果。
 
-启用思考模式并携带工具参数时，DeepSeek 要求后续请求完整保留先前响应的 `reasoning_content`。因此历史不再只保存用户输入和最终文本，还保留思考字段、工具请求及工具结果。它们用于继续 API 对话；终端只显示最终回复和执行位置，不打印模型思考内容。详见 [DeepSeek 思考模式的工具调用说明](https://api-docs.deepseek.com/guides/thinking_mode/)。
+启用思考模式并携带工具参数时，DeepSeek 要求后续请求完整保留先前响应的 `reasoning_content`。因此历史不再只保存用户输入和最终文本，还保留思考字段、工具请求及工具结果。它们用于继续 API 对话；终端展示中间和最终回复的正文，以及执行位置。详见 [DeepSeek 思考模式的工具调用说明](https://api-docs.deepseek.com/guides/thinking_mode/)。
 
 ## 9. 哪些地方做了教学简化
 
@@ -351,7 +355,7 @@ Provider 负责请求模型并转换响应，Agent 负责执行工具和继续�
 
 1. 在 `data/plugins/helloworld/main.py` 的插件类增加 `@filter.command("ping")` 方法，使用 `yield event.plain_result("pong")`。重启后输入 `/ping`，观察它为什么不调用模型；再连续 `yield` 两条不同结果，观察发送顺序。
 2. 修改 `core/config.py` 的 `bot_name`，观察命令和聊天回复为什么一起变化；确认历史里保存的是装饰前的回复。
-3. 临时把 `max_agent_steps` 改为 `1`，用 `--provider mock` 启动并输入 `calc 12 + 30`，观察为什么工具已经执行，却还没有足够步数让模型整理最终答案。实验后改回 `4`。
+3. 临时把 `max_agent_steps` 改为 `1`，用 `--provider deepseek` 启动并请求模型使用 `calculate`。如果模型返回工具调用，观察工具结果写入后，Agent 怎样报告步数上限。实验后改回 `4`。
 
 读完后，再打开原项目中的同名文件，对比被省略的部分。这里支持插件异步生成器的基本转发过程，原项目还有更多阶段、事件钩子和调度细节。
 

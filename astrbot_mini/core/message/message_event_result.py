@@ -1,40 +1,85 @@
-"""平台无关的待发送结果：插件或 Agent 生成它，后续阶段装饰并发送它。"""
+"""Ordered message chains and results waiting to be sent."""
 
-# 【第一阶段已有】这是可变的回复数据对象，不是发送操作；装饰阶段会修改它的 text。
-# 每次 yield 应创建一条新结果，已消费的结果由插件／Agent 子阶段清理。
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+from .components import At, BaseMessageComponent, Plain
+
+_Chain = TypeVar("_Chain", bound="MessageChain")
 
 
 @dataclass
-class MessageEventResult:
-    """承载一条纯文本回复；创建结果并不等于发送消息。
+class MessageChain:
+    """Store the segments of a reply in display order."""
 
-    Mini 只保留 text 字段，便于观察处理链路，不包含原项目的多媒体消息组件。
-    ResultDecorateStage 会修改这里的文本，RespondStage 再交给平台发送。
+    chain: list[BaseMessageComponent] = field(default_factory=list)
 
-    Attributes:
-        text: 回复正文，进入发送阶段前可能已添加机器人名称前缀。
-    """
-
-    # 【第三次调整】原有文本结果支持默认空正文，并新增下方链式追加和正文读取接口。
-    text: str = ""
-
-    def message(self, text: str) -> "MessageEventResult":  # 链式调用的追加内容函数
-        """通过与 AstrBot 一致的链式接口追加文本。
+    def message(self: _Chain, text: str) -> _Chain:
+        """Append a text segment.
 
         Args:
-            text: 要追加到结果中的纯文本。
+            text: Plain text to append.
 
         Returns:
-            当前结果对象，便于继续链式调用。
+            This message chain for further chaining.
         """
-        self.text = f"{self.text} {text}" if self.text else text
+        if text or self.get_plain_text():
+            self.chain.append(Plain(text))
         return self
 
-    def get_plain_text(self) -> str:
-        """读取当前结果中的纯文本内容。
+    def get_plain_text(self, with_other_comps_mark: bool = False) -> str:
+        """Project the message chain to text for text-only consumers.
+
+        Args:
+            with_other_comps_mark: Include a label for each non-text segment.
 
         Returns:
-            结果当前保存的纯文本内容。
+            The space-separated text and optional segment labels in order.
         """
-        return self.text
+        parts = []
+        for segment in self.chain:
+            if isinstance(segment, Plain):
+                parts.append(segment.text)
+            elif with_other_comps_mark:
+                if isinstance(segment, At):
+                    parts.append(f"@{segment.name or segment.qq}")
+                else:
+                    parts.append(f"[{segment.type.value}]")
+        return " ".join(parts)
+
+
+class MessageEventResult(MessageChain):
+    """Carry the reply that the pipeline will decorate and send."""
+
+    def __init__(
+        self, text: str = "", *, chain: list[BaseMessageComponent] | None = None
+    ) -> None:
+        """Create a result from text, message segments, or both.
+
+        Args:
+            text: Optional text to append to the reply.
+            chain: Optional segments to copy into the result.
+        """
+        super().__init__(list(chain) if chain is not None else [])
+        if text:
+            self.message(text)
+
+    @property
+    def text(self) -> str:
+        """Expose the plain text expected by existing plugins."""
+        return self.get_plain_text()
+
+    @text.setter
+    def text(self, value: str) -> None:
+        """Replace the plain text while keeping the other segments in order.
+
+        Args:
+            value: Replacement text, inserted at the first text segment's position.
+        """
+        first_plain = next(
+            (index for index, part in enumerate(self.chain) if isinstance(part, Plain)),
+            0,
+        )
+        self.chain[:] = [part for part in self.chain if not isinstance(part, Plain)]
+        if value:
+            self.chain.insert(first_plain, Plain(value))

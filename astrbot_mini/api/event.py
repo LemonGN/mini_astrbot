@@ -5,8 +5,8 @@
 """
 # 【第三次调整】本轮仅统一中文说明；这里继续导出原有事件、结果与过滤器入口。
 
-from ..core.message.message_event_result import MessageEventResult
+from ..core.message.message_event_result import MessageChain, MessageEventResult
 from ..core.platform.astr_message_event import AstrMessageEvent
 from ..core.star import filter
 
-__all__ = ["AstrMessageEvent", "MessageEventResult", "filter"]
+__all__ = ["AstrMessageEvent", "MessageChain", "MessageEventResult", "filter"]

@@ -1,5 +1,5 @@
 """向浏览器发布回复，由 EventBus 继续管理消息处理任务。"""
-# 【第三次调整】本轮仅统一中文说明；入队、回复和完成通知的数据协议不变。
+# 【第三次调整】统一网页事件的中文说明。
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class WebMessageEvent(AstrMessageEvent):
         if kind == "completed":
             update["error"] = self.error
             update["stopped"] = self.is_stopped()
-            # 完成通知发布时流水线已退出，复制轨迹供 Flask 线程读取。
+            # 【第四次调整】完成通知发出时复制阶段轨迹，供 Flask 线程读取。
             update["stages"] = self.stage_trace.copy()
         with self.update_lock:
             self.updates.append(update)
@@ -59,4 +59,4 @@ class WebMessageEvent(AstrMessageEvent):
         Args:
             result: RespondStage 提供的已装饰回复。
         """
-        self.publish("reply", result.text)
+        self.publish("reply", result.get_plain_text(with_other_comps_mark=True))

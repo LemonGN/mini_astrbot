@@ -90,7 +90,7 @@
 
 原有 [Hello World](data/plugins/helloworld/main.py) 和 [加法校验插件](data/plugins/add/main.py) 继续保留。
 
-`/tool_demo` 使用 Mock 的固定规则触发工具调用，便于离线重复观察；Mock 不理解任意自然语言工具请求。
+`/tool_demo` 向模型提交对 `greet_user` 的调用请求。使用 DeepSeek 可观察模型发出的工具调用，Mock 会复述提示词。
 
 ## 4. 中文注释调整
 

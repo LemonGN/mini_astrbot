@@ -1,9 +1,12 @@
 """Verify partial initialization and ordered shutdown of owned async tasks."""
 
 import asyncio
+import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,6 +24,76 @@ from astrbot_mini.core.star.star_manager import PluginManager
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     """Keep resources alive until every task using them has finished."""
+
+    async def test_loader_uses_json_for_pipeline_settings(self) -> None:
+        """Load the core JSON at startup and use defaults when it is absent."""
+        settings = {
+            "session_allowlist": ["terminal:FriendMessage:local"],
+            "disabled_sessions": ["web:FriendMessage:S1"],
+            "blocked_keywords": ["示例词"],
+            "rate_limit_count": 3,
+            "rate_limit_seconds": 2.5,
+            "rate_limit_strategy": "stall",
+            "agent_runner_type": "third-party-demo",
+        }
+        lifecycle = AsyncMock(spec=AstrBotCoreLifecycle)
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"MINI_RATE_LIMIT_COUNT": "invalid"}),
+            patch(
+                "astrbot_mini.core.initial_loader.get_astrbot_data_path",
+                return_value=Path(directory),
+            ),
+            patch(
+                "astrbot_mini.core.initial_loader.AstrBotCoreLifecycle",
+                return_value=lifecycle,
+            ),
+        ):
+            await InitialLoader().start(provider_name="mock")
+            defaults = lifecycle.initialize.await_args.args[0]
+            self.assertEqual(defaults.rate_limit_count, 0)
+            self.assertEqual(defaults.agent_runner_type, "local")
+
+            (Path(directory) / "cmd_config.json").write_text(
+                json.dumps(settings, ensure_ascii=False), encoding="utf-8"
+            )
+            await InitialLoader().start(
+                provider_name="mock", platform_name="web", web_port=6200
+            )
+
+        config = lifecycle.initialize.await_args.args[0]
+        for name, value in settings.items():
+            self.assertEqual(getattr(config, name), value)
+        self.assertEqual(config.provider_name, "mock")
+        self.assertEqual(config.platform_name, "web")
+        self.assertEqual(config.web_port, 6200)
+
+    async def test_loader_reports_invalid_pipeline_json_before_startup(self) -> None:
+        """Identify bad core settings before creating lifecycle resources."""
+        with (
+            TemporaryDirectory() as directory,
+            patch(
+                "astrbot_mini.core.initial_loader.get_astrbot_data_path",
+                return_value=Path(directory),
+            ),
+            patch("astrbot_mini.core.initial_loader.AstrBotCoreLifecycle") as lifecycle,
+        ):
+            config_path = Path(directory) / "cmd_config.json"
+            for contents, error in (
+                ("{", "Expecting property name"),
+                ("[]", "Expected a JSON object"),
+                ('{"blocked_keywords": "spam"}', "blocked_keywords must be an array"),
+                ('{"rate_limit_count": true}', "rate_limit_count must be"),
+                ('{"rate_limit_counts": 3}', "Unknown settings: rate_limit_counts"),
+            ):
+                with self.subTest(contents=contents):
+                    config_path.write_text(contents, encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        ValueError, rf"cmd_config\.json: {error}"
+                    ):
+                        await InitialLoader().start(provider_name="mock")
+
+        lifecycle.assert_not_called()
 
     async def test_provider_initialization_failure_closes_partial_resources(
         self,

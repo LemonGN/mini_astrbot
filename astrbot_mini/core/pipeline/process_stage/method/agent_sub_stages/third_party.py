@@ -1,7 +1,6 @@
-"""演示流水线将执行权交给独立 Agent 时的边界。"""
+"""【第四次调整】新增文件。演示流水线将执行权交给独立 Agent 时的边界。"""
 
 from collections.abc import AsyncGenerator
-from typing import cast
 
 from .....agent.runners.third_party_demo import ThirdPartyDemoRunner
 from .....platform.astr_message_event import AstrMessageEvent
@@ -33,7 +32,7 @@ class ThirdPartyAgentSubStage(Stage[None]):
             回复已经写入 event.result 的控制信号。
         """
         event.record_stage(type(self).__name__)
-        request = cast(ProviderRequest, event.get_extra("provider_request"))
+        request: ProviderRequest = event.get_extra("provider_request")
         await self.ctx.plugin_manager.call_event(
             EventType.OnLLMRequestEvent, event, request
         )

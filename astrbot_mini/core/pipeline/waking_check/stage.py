@@ -2,6 +2,7 @@
 
 import logging
 
+from ...message.components import Plain
 from ...platform.astr_message_event import AstrMessageEvent
 from ...star.filter import CommandFilter, PermissionTypeFilter
 from ...star.star_handler import EventType
@@ -17,7 +18,7 @@ class WakingCheckStage(Stage[None]):
     async def process(self, event: AstrMessageEvent) -> None:
         """检查过滤条件，此阶段不执行插件方法。
 
-        伪代码：
+        【第四次调整】补充唤醒和处理器匹配伪代码：
             修剪输入 → 空消息停止 → 标记管理员
             逐个筛选入站处理器 → 先匹配命令路径，再检查其他过滤条件与权限
                 过滤或参数解析出错 → 保存错误给 ProcessStage → 返回
@@ -28,21 +29,26 @@ class WakingCheckStage(Stage[None]):
         Args:
             event: 输入事件，也用于向后续阶段交接各处理器的参数。
         """
-        event.message_obj.message_str = event.message_str.strip()
+        event.message_obj.message_str = event.message_str.strip() # 裁剪
         event.set_extra("activated_handlers", [])
         # 【第三次调整】按处理器分别保存解析参数，避免命令参数被传给无关监听器。
         event.set_extra("handlers_parsed_params", {})
-        if not event.message_str:
+        if not event.message_str and all(
+            isinstance(part, Plain) for part in event.get_messages()
+        ):
             event.stop_event()
             return
         # 【第三次调整】根据服务端管理员配置分配角色，不接受消息正文自行声明权限。
-        if event.get_sender_id() in self.ctx.config.admins_id:
+        if event.get_sender_id() in self.ctx.config.admins_id:  # 根据管理员配置，给AstrbotMessageEvent实例分配角色
             event.role = "admin"
         activated = []  # 记录通过的StarHandlerMetaData
         parsed = {}
-        for metadata in (
+
+
+        for metadata in ( # 接下来会库库操作 extras 字段
             self.ctx.plugin_manager.star_handlers
         ):  # handlers是根据优先级排好序的， 对每一个handler
+            # 只对 @AdapterMessageEvent 的handler才进行参数匹配
             if metadata.event_type is not EventType.AdapterMessageEvent:
                 continue
             event.extras.pop("parsed_params", None)
@@ -51,6 +57,7 @@ class WakingCheckStage(Stage[None]):
             # 【第三次调整】先匹配命令及其他条件，再检查权限，不依赖装饰器书写顺序。
             conditions = sorted(  # 对HandlerFilter 们排序
                 metadata.event_filters,
+                # 如果先查权限，就可能为一个你根本没请求的命令报「需要管理员权限」
                 key=lambda item: (
                     0
                     if isinstance(item, CommandFilter)
@@ -60,18 +67,19 @@ class WakingCheckStage(Stage[None]):
                 ),
             )
             try:
-                passed = bool(conditions)  # True
-                for condition in conditions:
-                    if not condition.filter(
+                passed = bool(conditions)  # 初始化为 True
+                for condition in conditions:    # 对当前handler的每个Filter实例都调用filter方法， 传入event进行匹配判断
+                    if not condition.filter(    # Command Filter会解析参数，放到event上， 使用 event.get_extra("parsed_params") 可以拿到
                         event, self.ctx.config
-                    ):  # 这是解析参数的时机
+                    ):
                         # 有一个没通过就不通过了
                         passed = False
+                        # 如果是权限原因导致未通过，那么要提示
                         if (
                             isinstance(condition, PermissionTypeFilter)
                             and condition.raise_error
                         ):
-                            raise ValueError(  # 权限原因导致未通过要提示
+                            raise ValueError(
                                 "Permission denied: administrator required."
                             )
                         break

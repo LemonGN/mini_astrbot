@@ -46,6 +46,7 @@ function addLog(item, update) {
   const labels = { queued: "已入队", reply: "收到回复", completed: "已完成", error: "发送失败" };
   // 【第三次调整】停止标志改显示为已停止传播，不再一律误认为忽略了空消息。
   const label = update.error ? `失败：${update.error}` : (update.stopped ? "已停止传播" : labels[update.type]);
+  // 【第四次调整】完成通知携带阶段轨迹，在状态列保留实际顺序并提供展开入口。
   for (const value of [`${(update.elapsed_ms ?? 0).toFixed(1)} ms`, item.sessionId, item.text]) {
     row.append(element("td", "", value));
   }

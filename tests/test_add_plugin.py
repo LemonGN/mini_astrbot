@@ -16,6 +16,7 @@ from astrbot_mini.core.conversation_mgr import ConversationManager
 from astrbot_mini.core.pipeline.context import PipelineContext
 from astrbot_mini.core.pipeline.scheduler import PipelineScheduler
 from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
+from astrbot_mini.core.provider.entities import ToolCall
 from astrbot_mini.core.provider.sources.mock_source import MockProvider
 from astrbot_mini.core.star.star_handler import EventType, StarHandlerMetadata
 from astrbot_mini.core.star.star_manager import PluginManager
@@ -69,12 +70,22 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_round_trip_and_reply_order(self) -> None:
         """先回复进度，再发送模型答案，最后校验计算结果。"""
-        replies, event = await self.run_command("/add 12 30")
+        with patch.object(
+            self.runner.provider,
+            "text_chat",
+            side_effect=[
+                LLMResponse(
+                    tool_calls=[ToolCall("calculate", {"expression": "12 + 30"})]
+                ),
+                LLMResponse(completion_text="42"),
+            ],
+        ):
+            replies, event = await self.run_command("/add 12 30")
         self.assertEqual(
             replies,
             [
                 "[MiniAstrBot] 现在让大模型使用工具计算 12 + 30",
-                "[MiniAstrBot] [模拟模型] 工具返回：12 + 30 = 42",
+                "[MiniAstrBot] 42",
                 "[MiniAstrBot] 大模型计算正确",
             ],
         )
@@ -91,13 +102,15 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(event.get_extra("add.response"))
         self.assertEqual(
             [handler.handler_name for handler in event.get_extra("activated_handlers")],
-            ["add"],
+            ["handle_empty_mention", "add"],
         )
 
     async def test_response_hook_ignores_other_commands(self) -> None:
         """验证其他命令的模型响应不会被误当作加法答案。"""
-        replies, event = await self.run_command("/ask calc 1 + 2")
-        self.assertEqual(replies, ["[MiniAstrBot] [模拟模型] 工具返回：1 + 2 = 3"])
+        replies, event = await self.run_command("/ask hello")
+        self.assertEqual(
+            replies, ["[MiniAstrBot] [模拟模型，无网络请求] 你说的是「hello」。"]
+        )
         self.assertIsNone(event.get_extra("add.response"))
 
     async def test_response_hook_can_modify_answer_before_delivery(self) -> None:
@@ -143,9 +156,16 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         # 【第三次调整】钩子异常日志统一由插件管理器输出，更新原有测试的日志来源。
-        with self.assertLogs(
-            "astrbot_mini.core.star.star_manager", level="ERROR"
-        ) as logs:
+        with (
+            self.assertLogs(
+                "astrbot_mini.core.star.star_manager", level="ERROR"
+            ) as logs,
+            patch.object(
+                self.runner.provider,
+                "text_chat",
+                return_value=LLMResponse(completion_text="42"),
+            ),
+        ):
             replies, _ = await self.run_command("/add 12 30")
         self.assertIn("hook failed", logs.output[0])
         self.assertEqual(len(replies), 3)
@@ -177,21 +197,40 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_signed_decimals_and_whitespace(self) -> None:
         """验证负数、小数精度、零值和空白字符的处理。"""
-        for text in ("/add -3.5 2", "/add 0.1 .2", "/add\t+0   -0", "/add 1. 2"):
-            with self.subTest(text=text):
+        for text, answer in (
+            ("/add -3.5 2", "-1.5"),
+            ("/add 0.1 .2", "0.3"),
+            ("/add\t+0   -0", "0"),
+            ("/add 1. 2", "3"),
+        ):
+            with (
+                self.subTest(text=text),
+                patch.object(
+                    self.runner.provider,
+                    "text_chat",
+                    return_value=LLMResponse(completion_text=answer),
+                ),
+            ):
                 replies, _ = await self.run_command(text)
                 self.assertEqual(replies[-1], "[MiniAstrBot] 大模型计算正确")
 
     async def test_large_integer_arguments_preserve_precision(self) -> None:
         """验证参数不会先转换为浮点数而丢失超出浮点精确范围的整数精度。"""
-        replies, _ = await self.run_command("/add 9007199254740993 1")
+        with patch.object(
+            self.runner.provider,
+            "text_chat",
+            return_value=LLMResponse(completion_text="9007199254740994"),
+        ) as chat:
+            replies, event = await self.run_command("/add 9007199254740993 1")
         self.assertIn("9007199254740993 + 1", replies[0])
-        self.assertIn("9007199254740993 + 1 = 9007199254740994", replies[1])
+        history = self.conversations.get_history(event.unified_msg_origin)
+        self.assertIn("9007199254740993 + 1", history[0]["content"])
+        chat.assert_awaited_once()
         self.assertEqual(replies[-1], "[MiniAstrBot] 大模型计算正确")
 
     async def test_invalid_arguments_do_not_call_the_agent(self) -> None:
         """在请求模型前拒绝缺失、多余或非数值参数。"""
-        with patch.object(self.runner, "run", new_callable=AsyncMock) as run:
+        with patch.object(self.runner, "_native_step") as run:
             for text, expected_error in (
                 ("/add", "Missing argument: left. Usage: /add <left> <right>"),
                 ("/add 1", "Missing argument: right. Usage: /add <left> <right>"),
@@ -208,7 +247,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         self.conversations.get_history(event.unified_msg_origin), []
                     )
-            run.assert_not_awaited()
+            run.assert_not_called()
 
     async def test_incorrect_model_answer_is_reported(self) -> None:
         """将模型最终答案与本地独立计算的和进行比较。"""

@@ -23,6 +23,7 @@ from astrbot_mini.core.pipeline.context import PipelineContext
 from astrbot_mini.core.pipeline.scheduler import PipelineScheduler
 from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
 from astrbot_mini.core.platform.message_type import MessageType
+from astrbot_mini.core.provider.entities import LLMResponse, ToolCall
 from astrbot_mini.core.provider.sources.mock_source import MockProvider
 from astrbot_mini.core.star.star_handler import EventType, StarHandlerMetadata
 from astrbot_mini.core.star.star_manager import PluginManager
@@ -102,13 +103,13 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_argument_errors_bypass_handlers_and_model(self):
         """在发起任何 Agent 请求前拒绝缺失或无效参数。"""
-        with patch.object(self.runner, "run", new_callable=AsyncMock) as run:
+        with patch.object(self.runner, "_native_step") as run:
             for text in ("/lab greet", "/lab greet 小明 invalid"):
                 event = await self.execute(text)
                 self.assertEqual(len(event.get_extra("replies")), 1)
                 self.assertTrue(event.is_stopped())
                 self.assertIsNone(event.get_result())
-            run.assert_not_awaited()
+            run.assert_not_called()
 
     async def test_greedy_text_and_complete_token_matching(self):
         """验证剩余文本收集，并排除只有名称前缀相同的错误匹配。"""
@@ -226,8 +227,10 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.provider, "text_chat", wraps=self.provider.text_chat) as chat:
             event = await self.execute("normal prompt")
         sent = chat.call_args.args[0]
-        self.assertEqual(sent[0], {"role": "system", "content": "temporary instruction"})
-        self.assertEqual(sent[-2], {"role": "user", "content": "changed"})
+        self.assertEqual(
+            sent[0].to_dict(), {"role": "system", "content": "temporary instruction"}
+        )
+        self.assertEqual(sent[-2].to_dict(), {"role": "user", "content": "changed"})
         history = self.conversations.get_history(event.unified_msg_origin)
         self.assertEqual(history[0]["content"], "earlier")
         self.assertNotIn("system", [item["role"] for item in history])
@@ -244,9 +247,9 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
             event.stop_event()
 
         self.manager.star_handlers.append(StarHandlerMetadata(stop, [], "stop", EventType.OnLLMRequestEvent))
-        with patch.object(self.runner, "run", new_callable=AsyncMock) as run:
+        with patch.object(self.runner, "step_until_done") as run:
             event = await self.execute("/study question")
-            run.assert_not_awaited()
+            run.assert_not_called()
         self.assertEqual(len(event.get_extra("replies")), 1)
         self.assertEqual(self.conversations.get_history(event.unified_msg_origin), [])
         self.assertFalse(event.get_extra("llm_lab.active"))
@@ -257,11 +260,21 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         tool = next(t for t in self.manager.llm_tools if t.name == "greet_user")
         self.assertEqual(tool.parameters["properties"], {"name": {"type": "string"}})
         self.assertEqual(tool.parameters["required"], ["name"])
-        event = await self.execute("/tool_demo 小明")
+        greeting = "Hello, 小明! Session: terminal:FriendMessage:local"
+        with patch.object(
+            self.provider,
+            "text_chat",
+            side_effect=[
+                LLMResponse(tool_calls=[ToolCall("greet_user", {"name": "小明"})]),
+                LLMResponse(completion_text=greeting),
+            ],
+        ):
+            event = await self.execute("/tool_demo 小明")
         self.assertIn("Hello, 小明!", event.get_extra("replies")[0])
         history = self.conversations.get_history(event.unified_msg_origin)
         self.assertEqual([m["role"] for m in history], ["user", "assistant", "tool", "assistant"])
         self.assertEqual(history[1]["tool_calls"][0]["id"], history[2]["tool_call_id"])
+        self.assertEqual(history[2]["content"], greeting)
 
     async def test_plugin_tool_context_is_isolated_between_concurrent_sessions(self):
         """验证两个工具调用交错执行时不会注入错误的事件。"""
@@ -283,10 +296,27 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
             return await original(event, name)
 
         tool.handler = delayed
-        first, second = await asyncio.gather(
-            self.execute("/tool_demo A", session="first"),
-            self.execute("/tool_demo B", session="second"),
-        )
+
+        async def respond(messages, tools):
+            """Return one structured tool request and echo its result.
+
+            Args:
+                messages: The conversation for the current task.
+                tools: The tools offered to the model.
+
+            Returns:
+                A tool request or the final response.
+            """
+            if messages[-1].role == "tool":
+                return LLMResponse(completion_text=messages[-1].content)
+            self.assertIn(tool, tools)
+            return LLMResponse(tool_calls=[ToolCall("greet_user", {"name": "learner"})])
+
+        with patch.object(self.provider, "text_chat", side_effect=respond):
+            first, second = await asyncio.gather(
+                self.execute("/tool_demo A", session="first"),
+                self.execute("/tool_demo B", session="second"),
+            )
         self.assertIn("FriendMessage:first", first.get_extra("replies")[0])
         self.assertNotIn("FriendMessage:second", first.get_extra("replies")[0])
         self.assertIn("FriendMessage:second", second.get_extra("replies")[0])

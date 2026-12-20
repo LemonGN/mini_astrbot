@@ -147,7 +147,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(replies["hooks"]), 3)
         self.assertIn("[学习示例]", replies["hooks"][1])
         self.assertIn("命令恢复执行", replies["hooks"][2])
-        self.assertIn("Hello, 小明! Session: web:FriendMessage:A", replies["plugin-tool"][0])
+        self.assertIn("请使用 greet_user 工具向 小明 问好。", replies["plugin-tool"][0])
         self.assertIn("Invalid argument count", replies["bad-argument"][0])
         self.assertIn("Permission denied", replies["denied"][0])
         completions = {item["request_id"]: item for item in updates if item["type"] == "completed"}
@@ -269,7 +269,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("你上一条说的是「first」", replies["second"])
         self.assertNotIn("你上一条", replies["other"])
         self.assertNotIn("你上一条", replies["third"])
-        self.assertIn("12 + 30 = 42", replies["tool"])
+        self.assertIn("你说的是「calc 12 + 30」", replies["tool"])
         history = self.lifecycle.conversation_manager.get_history("web:FriendMessage:A")
         self.assertEqual(
             [item["content"] for item in history if item["role"] == "user"], ["third"]
@@ -295,10 +295,20 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [item["type"] for item in updates], ["queued", "reply", "completed"]
         )
+        # 【第四次调整】验证网页完成通知携带当前消息实际走过的阶段。
         self.assertEqual(updates[-1]["stages"][0], "WakingCheckStage")
         self.assertEqual(
-            updates[-1]["stages"][-3:],
-            ["StarRequestSubStage", "ResultDecorateStage", "RespondStage"],
+            updates[-1]["stages"][-8:],
+            [
+                "Main.handle_empty_mention",
+                "ResultDecorateStage",
+                "RespondStage",
+                "ResultDecorateStage",
+                "RespondStage",
+                "OnAfterMessageSentEvent",
+                "ResultDecorateStage",
+                "RespondStage",
+            ],
         )
         response = await self.client.get(
             "/api/updates", params={"client_id": "browser", "after": len(updates)}

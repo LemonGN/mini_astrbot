@@ -41,7 +41,7 @@ python3 -m venv .venv
 ```text
 /sid
 /helloworld
-/ask calc 12 + 30
+/ask 请使用 calculate 工具计算 12 + 30
 我刚才说了什么？
 /reset
 /ask
@@ -53,7 +53,7 @@ python3 -m venv .venv
 | --- | --- |
 | `/sid` | 装饰器声明处理器，过滤器选中处理器，插件准备结果，下游发送；没有模型调用 |
 | `/helloworld` | 保留你已有的三次 `yield` 与两次 `0.5` 秒等待；每次产出都经过一次装饰与发送 |
-| `/ask calc 12 + 30` | 插件产出的对象是 `ProviderRequest`，流程转入 Agent，再完成工具往返 |
+| `/ask 请使用 calculate 工具计算 12 + 30` | 插件产出 `ProviderRequest` 交给 Agent。使用 DeepSeek 时，模型返回工具调用后会进入工具循环 |
 | 普通消息 | 直接创建模型请求，与 `/ask` 共用会话历史和 Agent 子阶段 |
 | `/reset` | 插件通过共享会话管理器清空当前会话，与该会话的其他消息保持互斥 |
 | `/ask` | 缺少正文时提示用法，不发起模型请求 |
@@ -175,14 +175,17 @@ flowchart TD
 再跟踪 [内置 `/ask` 命令](astrbot_mini/builtin_stars/builtin_commands/main.py)：
 
 ```text
-/ask calc 12 + 30
+/ask 请使用 calculate 工具计算 12 + 30
   → 插件取出命令正文
-  → yield ProviderRequest(prompt="calc 12 + 30")
+  → yield ProviderRequest(prompt="请使用 calculate 工具计算 12 + 30")
   → StarRequestSubStage 把请求交给 ProcessStage
   → ProcessStage 转入 AgentRequestSubStage
-  → 加载历史副本，追加 user 消息
-  → ToolLoopAgentRunner.run(...)
-  → 成功后保存完整历史，准备结果
+  → InternalAgentSubStage 创建 MainAgentSession
+  → AgentSession.run_turn() 提供启动 NativeAgentSession.execute_turn() 任务的响应流
+  → _prepare_turn() 准备请求，step_until_done() 逐轮调用 step()
+  → 每轮启动 ToolLoopAgentRunner._native_step() 任务，请求模型并处理响应
+  → 有中间正文时先发送，单步任务收到确认后执行工具；有最终回复时保存历史
+  → _finish_turn() 将最终响应交还流水线
   → 装饰与发送
 ```
 
@@ -194,13 +197,13 @@ flowchart TD
 
 [加法插件](data/plugins/add/main.py) 接收两个带可选正负号的整数或小数，例如 `/add 12 30`、`/add -3.5 2`、`/add 0.1 0.2`。命令过滤器原本就只匹配首词，参数保留在 `event.message_str` 中，由插件使用 `split()` 解析，无须更改命令分发。
 
-在 `mini_astrbot` 目录运行离线示例：
+配置好 DeepSeek 后，在 `mini_astrbot` 目录运行加法示例。
 
 ```powershell
-& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --provider mock
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --provider deepseek
 ```
 
-输入 `/add 12 30`，依次看到插件提示“现在让大模型使用工具计算 12 + 30”、模型答案和“大模型计算正确”。改用 `--provider deepseek` 可使用配置好的真实模型。
+输入 `/add 12 30`，依次观察插件的进度回复、模型答案和本地校验结论。Mock 模式会复述提示词，可用来观察命令如何把请求交给 Agent。
 
 插件使用与原版相同的请求和响应钩子模式。以下为关键交接逻辑，完整的标记清理和参数校验见插件源码：
 
@@ -219,7 +222,7 @@ async def on_llm_response(self, event, response):
 
 `yield event.request_llm(...)` 暂停插件；外层进入 Agent，提供已注册的 `calculate` 工具并完成模型与工具往返。Agent 返回 `LLMResponse`，框架先调用响应钩子，再保存历史并发送模型答案，最后恢复命令生成器。加法插件的钩子只捕获带有本插件标记的响应，保存在当前事件中，命令恢复后用本地 `Decimal` 加法进行独立校验。请求对象不直接执行工具，真实模型是否调用工具仍由其返回的工具请求决定。临时标记在 `finally` 中清理，实例上不存储单条消息的答案。
 
-插件要求模型只输出结果数值，也接受以 `= 数值` 结尾的算式（包括 Mock 的工具结果回复）。无法解析的回复会提示无法校验；数值不符会提示计算错误和正确结果；请求失败会提示无法校验，不读取旧历史冒充本次答案。提示和校验结论不写入模型历史，模型请求及其工具往返仍按原有规则保存。修改插件后需要重启程序。
+插件要求模型只输出结果数值，也接受以 `= 数值` 结尾的算式。无法解析的回复会提示无法校验；数值不符会提示计算错误和正确结果；请求失败会提示无法校验，不读取旧历史冒充本次答案。提示和校验结论不写入模型历史，模型请求及其工具往返仍按原有规则保存。修改插件后需要重启程序。
 
 ### 与原版的对应关系和迁移
 
@@ -247,10 +250,10 @@ Mini 仍是教学子集，不是原版插件运行时的完整替代品。本轮
 
 `ToolLoopAgentRunner(provider)` 默认带计算工具，也可以用 `tools=[...]` 显式注入其他 `FunctionTool`。工具注册时检查名称冲突；运行时仍检查模型请求的工具是否存在。工具调用失败要生成对应的工具结果，让模型得到每个 `tool_call_id` 的答复。
 
-对 `calc 12 + 30`，重点观察 `messages` 的顺序：
+当模型为「请使用 calculate 工具计算 12 + 30」返回工具请求时，可以观察 `messages` 的顺序。
 
 ```text
-user: calc 12 + 30
+user: 请使用 calculate 工具计算 12 + 30
 assistant: tool_calls=[{id, function: {name: calculate, arguments: ...}}]
 tool: tool_call_id=同一个 id，content=12 + 30 = 42
 assistant: 最终文本
@@ -310,6 +313,8 @@ mini_astrbot/
 │   │       └── main.py              # Main；实现 /help、/sid、/reset、/ask 命令。
 │   └── core
 │       ├── agent
+│       │   ├── main_session.py      # MainAgentSession；请求准备、钩子和历史提交。
+│       │   ├── native_session.py    # NativeAgentSession；组织一次本地 Agent 回合。
 │       │   ├── runners
 │       │   │   └── tool_loop_agent_runner.py  # ToolLoopAgentRunner；驱动模型请求与工具执行循环。
 │       │   └── tool.py              # FunctionTool；保存工具描述、参数结构和执行函数。
@@ -352,7 +357,7 @@ mini_astrbot/
 │       ├── provider
 │       │   ├── sources
 │       │   │   ├── deepseek_source.py  # DeepSeekProvider；调用真实 API 并转换请求、响应和错误。
-│       │   │   └── mock_source.py      # MockProvider；离线模拟模型回复和工具请求。
+│       │   │   └── mock_source.py      # MockProvider；离线复述文本和演示会话历史。
 │       │   ├── entities.py         # ProviderRequest, ToolCall, LLMResponse；定义模型链路的数据对象。
 │       │   ├── manager.py           # ProviderManager；创建、获取并关闭选定的模型服务。
 │       │   └── provider.py          # Provider；定义单次模型请求和客户端关闭接口。
@@ -447,7 +452,7 @@ Mini 网页接口：
 
 重复提交相同 `request_id` 不会重复处理。更新中的 `reply` 带 `text`，`completed` 带 `error` 和 `stopped`，三种通知都带消息 ID、会话 ID 和 `elapsed_ms`。关闭网页不取消已经入队的消息；模型和插件仍按会话顺序执行。
 
-网页集成测试通过真正的 Flask HTTP 服务验证不同会话并发、同会话排队、会话历史隔离、清空历史、工具调用、增量游标和退出清理：
+网页集成测试通过真正的 Flask HTTP 服务验证不同会话并发、同会话排队、会话历史隔离、清空历史、工具示例的提示词、增量游标和退出清理。
 
 ```powershell
 & .\mini_astrbot\.venv\Scripts\python.exe -X utf8 -m unittest discover -s mini_astrbot/tests -p test_web_adapter.py -v

@@ -51,16 +51,16 @@ class LLMLab(Star):
 
     @filter.command("tool_demo")
     async def tool_demo(self, event: AstrMessageEvent, name: str = "learner"):
-        """通过固定指令，让离线模型稳定地请求调用插件工具。
+        """Ask the model to greet someone using the plugin tool.
 
         Args:
-            event: 当前消息事件。
-            name: 交给模型，并最终传入工具调用的名字。
+            event: The current message event.
+            name: The person to greet.
 
         Yields:
-            可由固定规则的 Mock Provider 处理的模型请求。
+            A model request asking for a call to greet_user.
         """
-        yield event.request_llm(prompt=f"tool greet_user {name}")
+        yield event.request_llm(prompt=f"请使用 greet_user 工具向 {name} 问好。")
 
     @filter.on_llm_request()
     async def before_model(self, event: AstrMessageEvent, request: ProviderRequest):

@@ -58,16 +58,13 @@ class MessageFlowTests(unittest.TestCase):
         after_reset = output.split("当前会话历史已清空。", 1)[1]
         self.assertNotIn("你上一条说的是", after_reset)
 
-    def test_tool_results_return_to_the_model(self) -> None:
-        """Complete a tool round trip and reject invalid calculations."""
-        output = self.run_chat(
-            ["calc -3.5 * 2", "calc 1 / 0", "calc invalid()", "/quit"]
-        )
-        self.assertIn("[tool] Result: -3.5 * 2 = -7.0", output)
-        self.assertIn("工具返回：-3.5 * 2 = -7.0", output)
-        self.assertEqual(output.count("[agent] Step 2/4"), 3)
-        self.assertIn("请检查是否除以零", output)
-        self.assertIn("请输入两个数字的运算", output)
+    def test_tool_like_prefixes_are_plain_text_in_mock_mode(self) -> None:
+        """Echo the old prefix examples without requesting a tool."""
+        messages = ["calc 12 + 30", "计算 -3.5 * 2", "tool greet_user Alice"]
+        output = self.run_chat([*messages, "/quit"])
+        for message in messages:
+            self.assertIn(f"你说的是「{message}」", output)
+        self.assertNotIn("[tool] Requested", output)
 
     def test_empty_input_stops_before_processing(self) -> None:
         """Prevent blank messages from reaching plugins, AI, or reply stages."""

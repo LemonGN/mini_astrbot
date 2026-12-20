@@ -13,8 +13,11 @@ InitialLoader 的三个工作
         └── 并发运行核心与 Dashboard    （mini中没有）
 """
 
+import json
+
 from .config import AstrBotConfig
 from .core_lifecycle import AstrBotCoreLifecycle
+from .utils.path_utils import get_astrbot_data_path
 
 
 class InitialLoader:
@@ -34,18 +37,45 @@ class InitialLoader:
             provider_name: 本次选择的模型服务，支持 deepseek 或 mock。
             platform_name: Input adapter to run: terminal or web.
             web_port: Local HTTP port for the web adapter.
+
+        Raises:
+            ValueError: The core JSON configuration cannot be read or is invalid.
         """
+        config_path = get_astrbot_data_path() / "cmd_config.json"
+        try:
+            try:
+                settings = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                settings = {}
+            if not isinstance(settings, dict):
+                raise ValueError("Expected a JSON object.")
+            unknown_keys = settings.keys() - {
+                "session_allowlist",
+                "disabled_sessions",
+                "blocked_keywords",
+                "rate_limit_count",
+                "rate_limit_seconds",
+                "rate_limit_strategy",
+                "agent_runner_type",
+            }
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown settings: {', '.join(sorted(unknown_keys))}."
+                )
+            config = AstrBotConfig(
+                provider_name=provider_name,
+                platform_name=platform_name,
+                web_port=web_port,
+                **settings,
+            )
+        except (ValueError, OSError, OverflowError) as exc:
+            raise ValueError(f"Could not load {config_path}: {exc}") from exc
+
         # 这里的 lifecycle 是局部变量，不是 InitialLoader 的成员；对象创建后尚未启动任何消息任务。
         lifecycle = AstrBotCoreLifecycle()
         try:
             # 配置先交给生命周期装配组件。await 等待初始化完成，避免终端提前接收到消息。
-            await lifecycle.initialize(
-                AstrBotConfig(
-                    provider_name=provider_name,
-                    platform_name=platform_name,
-                    web_port=web_port,
-                )
-            )
+            await lifecycle.initialize(config)
             await lifecycle.start(demo=demo)
         finally:
             # 【第二阶段调整】初始化中途失败也会进入 finally，由 stop 检查哪些资源已经创建。

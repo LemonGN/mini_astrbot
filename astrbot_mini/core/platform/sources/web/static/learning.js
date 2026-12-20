@@ -41,7 +41,7 @@ export const lessons = [
     label: "04 · 工具",
     description: "用 @llm_tool 声明工具，模型提供参数，框架注入当前消息事件。",
     commands: ["/tool_demo 小明"],
-    expected: "Mock 会按固定规则调用 greet_user，回复中带当前会话标识。真实模型是否调用工具取决于响应。",
+    expected: "使用 DeepSeek 观察模型是否请求调用 greet_user。工具执行后会返回当前会话标识。Mock 会复述提示词。",
     source: "llm_lab/main.py",
     usesModel: true,
   },

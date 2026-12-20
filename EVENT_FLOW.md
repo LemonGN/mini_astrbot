@@ -144,7 +144,7 @@ dispatch() 从队列取出 event
 ProcessStage
 ├── StarRequestSubStage        执行插件，交出回复或 ProviderRequest
 └── AgentRequestSubStage       校验、分派并在退出时清理请求
-    ├── InternalAgentSubStage  本地工具循环、Provider 调用和会话历史
+    ├── InternalAgentSubStage  启动本地回合并消费回复
     └── ThirdPartyAgentSubStage 委托独立 Agent，使用离线 Runner 演示
 ```
 
@@ -152,60 +152,52 @@ ProcessStage
 
 ### 阶段设置与实验
 
-启动前在同一个终端设置环境变量。会话键可以用 `/sid` 查看，终端默认是 `terminal:FriendMessage:local`，网页第一个会话是 `web:FriendMessage:S1`。
+编辑 [data/cmd_config.json](data/cmd_config.json)，然后重启 Mini。缺少文件或字段时使用下表的默认值。会话键可以用 `/sid` 查看，终端默认是 `terminal:FriendMessage:local`，网页第一个会话是 `web:FriendMessage:S1`。
 
-| 环境变量 | 默认值 | 行为 |
+| JSON 字段 | 默认值 | 行为 |
 | --- | --- | --- |
-| `MINI_SESSION_ALLOWLIST` | 空 | 逗号分隔的完整会话键或群 ID。填写后仅放行命中的会话或群。 |
-| `MINI_DISABLED_SESSIONS` | 空 | 逗号分隔的完整会话键，同时禁用该会话的命令和聊天。 |
-| `MINI_RATE_LIMIT_COUNT` | `0` | 每个会话在滑动窗口内可通过的消息数，`0` 关闭。 |
-| `MINI_RATE_LIMIT_SECONDS` | `10` | 滑动窗口长度，单位为秒。 |
-| `MINI_RATE_LIMIT_STRATEGY` | `discard` | `discard` 停止传播，`stall` 异步等待。等待时其他会话可继续处理。 |
-| `MINI_BLOCKED_KEYWORDS` | 空 | 逗号分隔的字面关键词，忽略大小写。命中后停止传播。 |
-| `MINI_AGENT_RUNNER` | `local` | `local` 选择内置 Agent，`third-party-demo` 运行第三方分支的离线演示。 |
+| `session_allowlist` | `[]` | 完整会话键或群 ID 的字符串数组。填写后仅放行命中的会话或群。 |
+| `disabled_sessions` | `[]` | 完整会话键的字符串数组，同时禁用这些会话的命令和聊天。 |
+| `rate_limit_count` | `0` | 每个会话在滑动窗口内可通过的消息数，`0` 关闭。 |
+| `rate_limit_seconds` | `10` | 滑动窗口长度，单位为秒。 |
+| `rate_limit_strategy` | `"discard"` | `"discard"` 停止传播，`"stall"` 异步等待。等待时其他会话可继续处理。 |
+| `blocked_keywords` | `[]` | 字面关键词的字符串数组，忽略大小写。命中后停止传播。 |
+| `agent_runner_type` | `"local"` | `"local"` 选择内置 Agent，`"third-party-demo"` 运行第三方分支的离线演示。 |
 
-在 `mini_astrbot` 目录用 PowerShell 运行第三方分支实验：
+要体验第三方分支，在 JSON 中把 `agent_runner_type` 改为 `"third-party-demo"`，再从 `mini_astrbot` 目录启动终端版。
 
 ```powershell
-$env:MINI_AGENT_RUNNER = "third-party-demo"
 python -X utf8 main.py --platform terminal
-# 输入 hello 或 /ask hello，观察 AgentRequestSubStage → ThirdPartyAgentSubStage
-# 退出后清除此设置，下一次启动将使用内置 Agent
-Remove-Item Env:MINI_AGENT_RUNNER
 ```
 
-在 bash 或 zsh 中也可以用 `MINI_AGENT_RUNNER=third-party-demo python3 -X utf8 main.py --platform terminal` 临时设置。这个分支通过演示 Runner 生成确定性文本，仍会触发请求与响应钩子。它仅在本进程内处理本轮提示词，无需模型密钥。预处理按 Mini 的纯文本能力实现，原版的媒体路径映射与语音转写可对照上游源码学习。
+输入 `hello` 或 `/ask hello`，观察 `AgentRequestSubStage → ThirdPartyAgentSubStage`。演示 Runner 在本进程内根据本轮提示词生成固定格式的回复，仍会触发请求与响应钩子，无需模型密钥。要恢复内置 Agent，将 `agent_runner_type` 改回 `"local"` 后重启。预处理按 Mini 的纯文本能力实现，原版的媒体路径映射与语音转写可对照上游源码学习。
 
 调度器的核心白话伪代码：
 
 ```text
 execute(event, 阶段下标):
 
-    如果下标超过阶段数量，或者消息已经停止：
-        return
-
-    调用当前阶段的 process(event)，得到 operation
-
-    如果 operation 是异步生成器：
-        用 aclosing 管理它
-        每取得一次产出：
-            如果消息已停止：break
-            await execute(event, 下一个阶段)
-            如果下游让消息停止了：break
-    否则：
-        await operation
+    从阶段下标开始遍历各阶段：
         如果消息已停止：return
-        await execute(event, 下一个阶段)
+        调用当前阶段的 process(event)，得到 operation
+
+        如果 operation 是异步生成器：
+            用 aclosing 管理它
+            每取得一次产出：
+                如果消息已停止：return
+                await execute(event, 下一个阶段)
+                如果下游让消息停止了：return
+        否则：
+            await operation
+        继续遍历下一个阶段
 ```
 
 例如执行到下标 6，`ProcessStage` 产出一次后：
 
 ```text
-execute(event, 6) 中的 async for 收到一次产出
+执行到下标 6 时，async for 收到一次产出
     → await execute(event, 7)：装饰
-        → await execute(event, 8)：发送
-            → await execute(event, 9)：超过阶段数量，return
-        ← 返回
+        → 同一个循环继续到下标 8：发送
     ← 返回
     → 再向当前 ProcessStage 生成器索取下一次产出
 ```
@@ -215,7 +207,9 @@ execute(event, 6) 中的 async for 收到一次产出
 普通协程阶段和生成器阶段的 `return`，对调度器的影响也不同：
 
 - WakingCheck 是普通协程：它 `return` 后，只要没有设置 `stopped`，调度器仍会执行下一阶段。所以过滤异常时可以先写入 `filter_error` 并返回，再由 ProcessStage 发送提示。
-- ProcessStage 是异步生成器：它 `return` 后，调度器的 `async for` 结束。调度器不会因此额外再跑一次下游；下游执行机会来自此前每一次 `yield`。
+- ProcessStage 是异步生成器：它 `return` 后，调度器的 `async for` 结束，外层的 `for` 继续访问后续阶段。如果结果已清理，装饰和发送会立即返回。
+
+普通消息「你好」会匹配 `Main.handle_empty_mention`。它在看到普通文本时直接返回，插件适配层补一个空 `yield`。随后默认 Agent 产出实际回复。最后，`ProcessStage` 耗尽，调度器再次进入尾部阶段。因此装饰和发送会各进入三次，只有第二次有待发送结果。
 
 ## 6. 唤醒检查：找到谁可以处理
 
@@ -427,24 +421,22 @@ sequenceDiagram
 ```text
 读取 event.extras["provider_request"]
     → 确认它是 ProviderRequest
-    → contexts 为 None 时加载当前会话历史；显式 [] 表示空上下文
-    → call_event(OnLLMRequestEvent, event, request)
-    → 如果 stopped：return
-    → 深拷贝请求上下文，追加本轮 user 消息
-    → 有请求专属 system_prompt 时，加入临时 system 消息
-    → 设置 current_event，await Runner.run()，finally 恢复绑定
-        → Runner 的 RuntimeError：准备错误回复，不提交本轮历史
-        → 正常返回：
-            → call_event(OnLLMResponseEvent, event, response)
-            → 如果 stopped：return
-            → 将钩子修改后的最终正文写回工作历史
-            → 保存历史；排除本轮临时 system 消息
-            → 将最终回复保存到 event.result
+    → InternalAgentSubStage 创建 MainAgentSession
+    → AgentSession.run_turn 启动回合响应流
+      └─ 回合任务 NativeAgentSession.execute_turn
+         → MainAgentSession._prepare_turn 加载历史，运行 OnLLMRequestEvent，构造本轮消息
+         → step_until_done 逐轮推进 step
+           └─ 单步任务 ToolLoopAgentRunner._native_step
+              → _recorded_responses 请求 Provider
+              → 中间响应交给流水线，等待确认后才执行本轮工具
+              → 最终响应触发 OnLLMResponseEvent，保存历史
+         → NativeAgentSession._finish_turn 返回最终响应
+    → 将最终回复或错误回复写入 event.result
     → yield None，交给外层装饰和发送
     → 恢复或关闭后，finally 清理 result 和 provider_request
 ```
 
-这里的请求前、响应后钩子围绕一次 `Runner.run()` 执行，不是 Runner 每请求一次 Provider 都重新执行它们。
+单步任务在执行插件工具期间绑定 `current_event`。消息任务持有该 UMO 的会话锁，直到本轮连同下游阶段一起结束。流水线停止或取消时，消息任务回收回合任务，回合任务再负责回收正在运行的单步任务。
 
 历史在装饰、发送前保存。因此发送失败不等于本轮历史从未保存；结果装饰一般只修改展示内容，不改已经保存的历史。
 
@@ -455,10 +447,10 @@ sequenceDiagram
 
 在 max_steps 限制内，逐轮执行：
     请求一次 Provider
-    将模型的 assistant 消息加入本轮工作历史
+    将模型的 assistant 消息加入本轮工作历史，再 yield 本轮 LLMResponse
 
     如果没有 tool_calls：
-        return 最终 LLMResponse
+        结束迭代
 
     对每个 tool_call：
         查找工具
@@ -470,10 +462,12 @@ sequenceDiagram
     继续请求 Provider，让模型读取工具结果
 
 达到次数上限：
-    添加次数上限提示，return 对应 LLMResponse
+    添加次数上限提示，yield 对应 LLMResponse
 ```
 
 `max_steps` 统计模型请求次数，包含读取工具结果后生成最终答复的请求，不是工具执行次数。一次模型响应也可能要求执行多个工具。
+
+只需要最终 `LLMResponse` 的调用方仍可以使用 `await Runner.run()`。
 
 工具函数返回的字符串先交回模型，不会直接作为插件的 `yield MessageEventResult` 发送给用户。
 

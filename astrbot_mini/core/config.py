@@ -1,23 +1,9 @@
-"""小项目的集中配置：默认值与环境变量在这里汇合，不依赖大项目配置系统。"""
+"""Runtime settings for Mini AstrBot."""
 
 # 教学版单独管理配置，不依赖父项目的配置系统。
 import os
 from dataclasses import dataclass, field
 from math import isfinite
-
-
-def _env_items(name: str) -> list[str]:
-    """读取逗号分隔的设置并忽略空项。
-
-    Args:
-        name: 要读取的环境变量名。
-
-    Returns:
-        去除首尾空白后的非空条目。
-    """
-    return [
-        item.strip() for item in os.environ.get(name, "").split(",") if item.strip()
-    ]
 
 
 @dataclass
@@ -49,6 +35,7 @@ class AstrBotConfig:
     provider_name: str = "deepseek"
     # default_factory 在每次创建配置实例时运行，能够读取当时的环境变量。
     # 若直接在类定义中读取，取到的则会是模块导入时的环境值。
+    # field 用来自定义字段的行为， 用来通过参数控制字段的默认值
     deepseek_api_key: str = field(
         default_factory=lambda: os.environ.get("DEEPSEEK_API_KEY", ""), repr=False
     )
@@ -63,40 +50,42 @@ class AstrBotConfig:
     )
     platform_name: str = "terminal"
     web_port: int = 6190
-    admins_id: list[str] = field(default_factory=lambda: _env_items("MINI_ADMINS"))
-    session_allowlist: list[str] = field(
-        default_factory=lambda: _env_items("MINI_SESSION_ALLOWLIST")
+    admins_id: list[str] = field(
+        default_factory=lambda: [
+            item.strip()
+            for item in os.environ.get("MINI_ADMINS", "").split(",")
+            if item.strip()
+        ]
     )
-    disabled_sessions: list[str] = field(
-        default_factory=lambda: _env_items("MINI_DISABLED_SESSIONS")
-    )
-    blocked_keywords: list[str] = field(
-        default_factory=lambda: _env_items("MINI_BLOCKED_KEYWORDS")
-    )
-    rate_limit_count: int = field(
-        default_factory=lambda: int(os.environ.get("MINI_RATE_LIMIT_COUNT", "0"))
-    )
-    rate_limit_seconds: float = field(
-        default_factory=lambda: float(os.environ.get("MINI_RATE_LIMIT_SECONDS", "10"))
-    )
-    rate_limit_strategy: str = field(
-        default_factory=lambda: os.environ.get("MINI_RATE_LIMIT_STRATEGY", "discard")
-    )
-    agent_runner_type: str = field(
-        default_factory=lambda: os.environ.get("MINI_AGENT_RUNNER", "local")
-    )
+    session_allowlist: list[str] = field(default_factory=list)
+    disabled_sessions: list[str] = field(default_factory=list)
+    blocked_keywords: list[str] = field(default_factory=list)
+    rate_limit_count: int = 0
+    rate_limit_seconds: float = 10
+    rate_limit_strategy: str = "discard"
+    agent_runner_type: str = "local"
 
     def __post_init__(self) -> None:
-        """检查限流参数和 Agent 分支设置。
+        """Validate the pipeline settings before startup.
 
         Raises:
-            ValueError: 条数、时间窗口、策略或 Agent 类型无效。
+            ValueError: A pipeline setting has an invalid type or value.
         """
-        if self.rate_limit_count < 0:
-            raise ValueError("MINI_RATE_LIMIT_COUNT must be non-negative.")
-        if not isfinite(self.rate_limit_seconds) or self.rate_limit_seconds <= 0:
-            raise ValueError("MINI_RATE_LIMIT_SECONDS must be finite and positive.")
-        if self.rate_limit_strategy not in {"discard", "stall"}:
-            raise ValueError("MINI_RATE_LIMIT_STRATEGY must be discard or stall.")
-        if self.agent_runner_type not in {"local", "third-party-demo"}:
-            raise ValueError("MINI_AGENT_RUNNER must be local or third-party-demo.")
+        for name in ("session_allowlist", "disabled_sessions", "blocked_keywords"):
+            items = getattr(self, name)
+            if not isinstance(items, list) or not all(
+                isinstance(item, str) for item in items
+            ):
+                raise ValueError(f"{name} must be an array of strings.")
+        if type(self.rate_limit_count) is not int or self.rate_limit_count < 0:
+            raise ValueError("rate_limit_count must be a non-negative integer.")
+        if (
+            type(self.rate_limit_seconds) not in (int, float)
+            or not isfinite(self.rate_limit_seconds)
+            or self.rate_limit_seconds <= 0
+        ):
+            raise ValueError("rate_limit_seconds must be a finite positive number.")
+        if self.rate_limit_strategy not in ("discard", "stall"):
+            raise ValueError("rate_limit_strategy must be discard or stall.")
+        if self.agent_runner_type not in ("local", "third-party-demo"):
+            raise ValueError("agent_runner_type must be local or third-party-demo.")

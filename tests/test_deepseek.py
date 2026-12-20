@@ -84,6 +84,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_history_and_reasoning_survive_the_next_turn(self) -> None:
         """Send linked tool results and preserve reasoning across conversations."""
+        from astrbot_mini.core.agent.message import Message
         from astrbot_mini.core.agent.runners.tool_loop_agent_runner import (
             ToolLoopAgentRunner,
         )
@@ -134,7 +135,12 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
-        messages = [{"role": "user", "content": "Please calculate 12 + 30."}]
+        first_message = {
+            "role": "user",
+            "content": "Please calculate 12 + 30.",
+            "name": "learner",
+        }
+        messages = [Message.from_dict(first_message)]
         runner = ToolLoopAgentRunner(self.provider)
         self.assertEqual((await runner.run(messages)).completion_text, "42")
         first_request, tool_request = self.requests
@@ -143,6 +149,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_request["reasoning_effort"], "high")
         self.assertEqual(first_request["thinking"], {"type": "enabled"})
         self.assertEqual(first_request["messages"][0]["role"], "system")
+        self.assertEqual(first_request["messages"][1], first_message)
         self.assertEqual(first_request["tools"][0]["function"]["name"], "calculate")
         self.assertNotIn("tool_choice", first_request)
         assistant, tool_result = tool_request["messages"][-2:]
@@ -152,11 +159,13 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("42", tool_result["content"])
 
         conversations = ConversationManager()
-        conversations.save_history("session-one", messages)
-        messages[-1]["content"] = "Mutating the request must not change stored history."
-        next_turn = conversations.get_history("session-one")
-        self.assertEqual(next_turn[-1]["content"], "42")
-        next_turn.append({"role": "user", "content": "What was the result?"})
+        conversations.save_history("session-one", [item.to_dict() for item in messages])
+        messages[-1].content = "Mutating the request must not change stored history."
+        next_turn = [
+            Message.from_dict(item) for item in conversations.get_history("session-one")
+        ]
+        self.assertEqual(next_turn[-1].content, "42")
+        next_turn.append(Message(role="user", content="What was the result?"))
         await runner.run(next_turn)
         previous_final = self.requests[-1]["messages"][-2]
         self.assertEqual(previous_final["reasoning_content"], "final reasoning")
@@ -165,6 +174,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_multiple_tool_calls_are_all_answered(self) -> None:
         """Provide a tool result for every ID returned in one assistant message."""
+        from astrbot_mini.core.agent.message import Message
         from astrbot_mini.core.agent.runners.tool_loop_agent_runner import (
             ToolLoopAgentRunner,
         )
@@ -211,7 +221,7 @@ class DeepSeekProtocolTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         result = await ToolLoopAgentRunner(self.provider).run(
-            [{"role": "user", "content": "Calculate two expressions."}]
+            [Message(role="user", content="Calculate two expressions.")]
         )
         self.assertEqual(result.completion_text, "3 and 12")
         tool_results = self.requests[-1]["messages"][-2:]

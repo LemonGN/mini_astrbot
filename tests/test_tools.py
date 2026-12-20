@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from astrbot_mini.core.agent.message import Message
 from astrbot_mini.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot_mini.core.agent.tool import FunctionTool
 from astrbot_mini.core.provider.entities import LLMResponse, ToolCall
@@ -42,7 +43,7 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
             ),
             LLMResponse(completion_text="Converted: HELLO"),
         ]
-        messages = [{"role": "user", "content": "Convert hello."}]
+        messages = [Message(role="user", content="Convert hello.")]
 
         answer = await ToolLoopAgentRunner(provider, tools=[tool]).run(messages)
 
@@ -50,14 +51,14 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
         handler.assert_awaited_once_with(text="hello")
         self.assertEqual(provider.text_chat.await_count, 2)
         self.assertEqual(provider.text_chat.await_args_list[0].kwargs["tools"], [tool])
-        self.assertEqual(messages[1]["reasoning_content"], "private continuation data")
+        self.assertEqual(messages[1].reasoning_content, "private continuation data")
         self.assertEqual(
-            json.loads(messages[1]["tool_calls"][0]["function"]["arguments"]),
+            json.loads(messages[1].tool_calls[0]["function"]["arguments"]),
             {"text": "hello"},
         )
         self.assertEqual(
             messages[2],
-            {"role": "tool", "tool_call_id": "custom-1", "content": "HELLO"},
+            Message(role="tool", tool_call_id="custom-1", content="HELLO"),
         )
         schema = tool.to_openai_tool()
         self.assertEqual(schema["function"]["name"], "uppercase")
@@ -72,12 +73,12 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
             LLMResponse(tool_calls=[ToolCall("unregistered", {}, id="unknown-1")]),
             LLMResponse(completion_text="The requested tool is unavailable."),
         ]
-        messages = [{"role": "user", "content": "Use an unavailable tool."}]
+        messages = [Message(role="user", content="Use an unavailable tool.")]
 
         await ToolLoopAgentRunner(provider, tools=[]).run(messages)
 
-        self.assertEqual(messages[2]["tool_call_id"], "unknown-1")
-        self.assertIn("未知工具", messages[2]["content"])
+        self.assertEqual(messages[2].tool_call_id, "unknown-1")
+        self.assertIn("未知工具", messages[2].content)
         self.assertEqual(provider.text_chat.await_args_list[0].kwargs["tools"], [])
 
     async def test_tool_failure_returns_feedback_without_exception_body(self) -> None:
@@ -90,16 +91,18 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
             LLMResponse(tool_calls=[ToolCall("broken", {}, id="failed-1")]),
             LLMResponse(completion_text="The tool failed."),
         ]
-        messages = [{"role": "user", "content": "Run the broken tool."}]
+        messages = [Message(role="user", content="Run the broken tool.")]
 
         self.assertEqual(
-            (await ToolLoopAgentRunner(provider, tools=[tool]).run(messages)).completion_text,
+            (
+                await ToolLoopAgentRunner(provider, tools=[tool]).run(messages)
+            ).completion_text,
             "The tool failed.",
         )
 
-        self.assertIn("ValueError", messages[2]["content"])
-        self.assertNotIn("secret", messages[2]["content"])
-        self.assertEqual(messages[2]["tool_call_id"], "failed-1")
+        self.assertIn("ValueError", messages[2].content)
+        self.assertNotIn("secret", messages[2].content)
+        self.assertEqual(messages[2].tool_call_id, "failed-1")
 
     async def test_bad_arguments_are_feedback_and_do_not_break_the_loop(self) -> None:
         """Handle model-generated keyword arguments that the handler rejects."""
@@ -110,12 +113,35 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
             ),
             LLMResponse(completion_text="The arguments were invalid."),
         ]
-        messages = [{"role": "user", "content": "Calculate."}]
+        messages = [Message(role="user", content="Calculate.")]
 
         await ToolLoopAgentRunner(provider).run(messages)
 
-        self.assertIn("TypeError", messages[2]["content"])
+        self.assertIn("TypeError", messages[2].content)
         self.assertEqual(provider.text_chat.await_count, 2)
+
+    async def test_calculator_results_are_returned_to_the_provider(self) -> None:
+        """Return calculator output or errors for structured tool requests."""
+        for expression, expected in (
+            ("-3.5 * 2", "-3.5 * 2 = -7.0"),
+            ("1 / 0", "请检查是否除以零"),
+            ("invalid()", "请输入两个数字的运算"),
+        ):
+            with self.subTest(expression=expression):
+                provider = AsyncMock(spec=Provider)
+                provider.text_chat.side_effect = [
+                    LLMResponse(
+                        tool_calls=[ToolCall("calculate", {"expression": expression})]
+                    ),
+                    LLMResponse(completion_text="Done"),
+                ]
+                messages = [Message(role="user", content="Use the calculator.")]
+
+                await ToolLoopAgentRunner(provider).run(messages)
+
+                self.assertEqual(provider.text_chat.await_count, 2)
+                self.assertEqual(messages[2].role, "tool")
+                self.assertIn(expected, messages[2].content)
 
     async def test_step_limit_finishes_every_call_and_closes_the_turn(self) -> None:
         """Bound model requests even when every response requests another tool."""
@@ -126,27 +152,28 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
                 ToolCall("calculate", {"expression": "3 * 4"}, id="two"),
             ]
         )
-        messages = [{"role": "user", "content": "Calculate repeatedly."}]
+        messages = [Message(role="user", content="Calculate repeatedly.")]
 
         answer = await ToolLoopAgentRunner(provider).run(messages, max_steps=1)
 
         provider.text_chat.assert_awaited_once()
         self.assertIn("最大模型调用次数", answer.completion_text)
         self.assertEqual(
-            [item["role"] for item in messages],
+            [item.role for item in messages],
             ["user", "assistant", "tool", "tool", "assistant"],
         )
-        self.assertEqual(
-            [item["tool_call_id"] for item in messages[2:4]], ["one", "two"]
-        )
-        self.assertEqual(messages[-1]["content"], answer.completion_text)
+        self.assertEqual([item.tool_call_id for item in messages[2:4]], ["one", "two"])
+        self.assertEqual(messages[-1].content, answer.completion_text)
 
-    async def test_explicit_empty_registry_disables_mock_calculation(self) -> None:
+    async def test_explicit_empty_registry_passes_no_tools_to_provider(self) -> None:
         """Distinguish an omitted tool list from deliberately disabling tools."""
-        messages = [{"role": "user", "content": "calc 1 + 2"}]
-        await ToolLoopAgentRunner(MockProvider(), tools=[]).run(messages)
-        self.assertEqual([item["role"] for item in messages], ["user", "assistant"])
-        self.assertNotIn("tool_calls", messages[-1])
+        messages = [Message(role="user", content="hello")]
+        provider = AsyncMock(spec=Provider)
+        provider.text_chat.return_value = LLMResponse(completion_text="hello")
+        await ToolLoopAgentRunner(provider, tools=[]).run(messages)
+        self.assertEqual(provider.text_chat.await_args.kwargs["tools"], [])
+        self.assertEqual([item.role for item in messages], ["user", "assistant"])
+        self.assertIsNone(messages[-1].tool_calls)
 
     async def test_cancellation_propagates_out_of_a_running_tool(self) -> None:
         """Keep shutdown cancellation separate from ordinary tool failures."""
@@ -162,14 +189,14 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(asyncio.CancelledError):
             await ToolLoopAgentRunner(provider, tools=[tool]).run(
-                [{"role": "user", "content": "Cancel."}]
+                [Message(role="user", content="Cancel.")]
             )
         provider.text_chat.assert_awaited_once()
 
     async def test_invalid_step_limit_does_not_request_the_model(self) -> None:
         """Reject unusable request budgets before mutating conversation state."""
         provider = AsyncMock(spec=Provider)
-        messages = [{"role": "user", "content": "Hello"}]
+        messages = [Message(role="user", content="Hello")]
         with self.assertRaisesRegex(ValueError, "at least one"):
             await ToolLoopAgentRunner(provider).run(messages, max_steps=0)
         provider.text_chat.assert_not_awaited()

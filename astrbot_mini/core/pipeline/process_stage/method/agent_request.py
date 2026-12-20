@@ -1,4 +1,8 @@
-"""将插件和普通聊天提交的模型请求转交给选定的 Agent。"""
+"""【第四次调整】将模型请求分派给内置 Agent 或第三方离线演示。
+
+InternalAgentSubStage 通过本地会话和 Runner 执行钩子、历史读写和工具循环。
+这里负责选择实现、转发产出并在请求结束时清理事件状态。
+"""
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -11,7 +15,7 @@ from .agent_sub_stages.internal import InternalAgentSubStage
 from .agent_sub_stages.third_party import ThirdPartyAgentSubStage
 
 
-class AgentRequestSubStage(Stage[None]):
+class AgentRequestSubStage(Stage[None]):  # 这个阶段是去调用 agent
     """启动时选择一个 Agent 实现，各次请求沿用相同的路由。"""
 
     async def initialize(self, ctx: PipelineContext) -> None:
@@ -40,6 +44,7 @@ class AgentRequestSubStage(Stage[None]):
         Raises:
             TypeError: 事件未携带有效的 ProviderRequest。
         """
+        # 【第四次调整】记录分派阶段。选中的具体 Agent 也会在自己的入口记录。
         event.record_stage(type(self).__name__)
         try:
             if not isinstance(event.get_extra("provider_request"), ProviderRequest):

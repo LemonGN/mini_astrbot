@@ -1,0 +1,9 @@
+{
+  "session_allowlist": [],
+  "disabled_sessions": [],
+  "blocked_keywords": [],
+  "rate_limit_count": 0,
+  "rate_limit_seconds": 10,
+  "rate_limit_strategy": "discard",
+  "agent_runner_type": "local"
+}

@@ -25,7 +25,7 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
     ) -> AsyncGenerator[ProviderRequest | None, None]:
         """调用匹配的绑定方法，逐个交出插件结果或模型请求。
 
-        伪代码：
+        【第四次调整】补充插件执行伪代码：
             依优先级遍历命中的处理器 → 读取各自的参数 → 调用绑定方法
             若是协程 → 等待完成 → 收集结果 → yield 控制信号
             若是异步生成器 → 逐次读取插件产出
@@ -45,6 +45,7 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
             TypeError: 插件产出的对象既不是 MessageEventResult，也不是 ProviderRequest。
         """
 
+        # 【第四次调整】实际进入插件子阶段时才记录轨迹。
         event.record_stage(type(self).__name__)
         logger.debug("[starRequestSubStage_check] Received event:\n%s", event)
 
@@ -65,9 +66,11 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
                 # 注意： handler 的类型是：
                 #  Callable[...,Awaitable[None] | AsyncGenerator[MessageEventResult | ProviderRequest, None],]
                 if isinstance(output, AsyncGenerator):  #
+                    has_yielded = False
                     # 与调度器、ProcessStage 的 aclosing 连成清理链：外层关闭时，最内层插件生成器也会被关闭。
                     async with aclosing(output):
                         async for result in output:
+                            has_yielded = True
                             # 插件这一层 yield 的是回复数据；保存到 event.result 后，再用 yield None 向外层发控制信号。
                             if isinstance(result, MessageEventResult):
                                 # 【第三次调整】标记插件已准备回复，后续不会额外触发默认模型聊天。
@@ -95,6 +98,11 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
                                     "Plugins must yield MessageEventResult or ProviderRequest."
                                 )
                             event.clear_result()
+                    # 生成器提前 return 时也交出一次下游控制权，和 AstrBot 的 call_handler 一致。
+                    if not has_yielded and not event.is_stopped():
+                        if event.get_result() is not None:
+                            event.set_extra("plugin_handled", True)
+                        yield None
                 else:  # 如果是 Awaitable
                     # 普通协程插件自行 set_result，例如 /sid；等待结束后同样让外层执行一次下游。
                     # 【第三次调整】协程处理器既可设置事件结果，也可直接返回文本结果对象。

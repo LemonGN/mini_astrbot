@@ -28,7 +28,7 @@ class TerminalAdapter(Platform):
         Raises:
             RuntimeError: 事件总线记录了消息处理错误时，将错误传回应用入口。
         """
-        logger.info("[terminal] Ready. Try /help, /sid, calc 12 + 30, or /quit.")
+        logger.info("[terminal] Ready. Try /help, /sid, /ask hello, or /quit.")
         # 样例覆盖命令、聊天历史、工具往返、工具错误、重置、未知命令及空消息。
         # iter/next 逐次取一条；即使样例用尽，也会以 /quit 正常结束。
         samples = iter(
@@ -38,10 +38,7 @@ class TerminalAdapter(Platform):
                 "/helloworld",
                 "你好，我叫小明",
                 "我刚才说了什么？",
-                "calc 12 + 30",
-                # 【第二阶段新增样例】演示插件请求模型，然后再进入工具循环。
-                "/ask calc 6 * 7",
-                "calc 10 / 0",
+                "/ask 请使用 calculate 工具计算 12 + 30。",
                 "/reset",
                 "这是新对话吗？",
                 "/missing",

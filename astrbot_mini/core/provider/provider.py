@@ -7,6 +7,7 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
+from ..agent.message import Message
 from ..agent.tool import FunctionTool
 from .entities import LLMResponse
 
@@ -16,12 +17,13 @@ class Provider(ABC):
 
     @abstractmethod
     async def text_chat(
-        self, messages: list[dict[str, Any]], tools: list[FunctionTool]
+        self, messages: list[Message] | list[dict[str, Any]], tools: list[FunctionTool]
     ) -> LLMResponse:
         """请求下一次模型响应，传入完整协议消息与可用工具定义。
 
         Args:
-            messages: 历史、当前 user 消息以及本轮已完成的工具往返。
+            messages: Conversation history, the current user message, and completed
+                tool exchanges, provided as Message objects or API dictionaries.
             tools: 【第二阶段调整】FunctionTool 定义列表，只使用 schema，不执行 handler。
 
         Returns:

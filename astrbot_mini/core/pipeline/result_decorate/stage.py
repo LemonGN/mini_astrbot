@@ -6,6 +6,7 @@
 
 import logging
 
+from ...message.components import Plain
 from ...platform.astr_message_event import AstrMessageEvent
 from ...star.star_handler import EventType
 from ..stage import Stage, register_stage
@@ -31,4 +32,7 @@ class ResultDecorateStage(Stage[None]):
                 EventType.OnDecoratingResultEvent, event
             )
         if event.result is not None and not event.is_stopped():
-            event.result.text = f"[{self.ctx.config.bot_name}] {event.result.text}"
+            prefix = f"[{self.ctx.config.bot_name}]"
+            event.result.chain.insert(
+                0, Plain(prefix if event.result.chain else f"{prefix} ")
+            )

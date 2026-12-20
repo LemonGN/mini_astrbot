@@ -48,11 +48,11 @@ rg -n "第三次调整" astrbot_mini data/plugins tests main.py requirements.txt
 | `observe: 测试消息` | 私聊、正则、自定义过滤器共同通过；先执行高优先级标注，再回复 |
 | `observe:` | 自定义过滤器不通过，正常进入模型聊天 |
 | `/study 插件为什么需要事件对象` | 进度回复 → 请求钩子 → 模型 → 响应钩子 → 回复装饰 → 发送后钩子 → 命令恢复 |
-| `/tool_demo 小明` | Mock 发出工具调用，框架执行插件的 greet_user，再把工具结果交回模型 |
+| `/tool_demo 小明` | 请求模型使用插件工具 `greet_user`。DeepSeek 返回工具调用后，框架执行并回传结果 |
 | `/add 12 30` | 保留原有模型计算、工具往返及本地校验示例 |
 | `/quit` | 退出并逆序销毁插件 |
 
-Mock 的工具请求是固定规则。`/tool_demo` 专门提供可重复的离线演示；真实模型是否调用工具取决于它的响应。
+在 Mock 模式下，`/tool_demo` 会展示交给模型的提示词。用 DeepSeek 观察工具往返，Agent 根据模型返回的 `tool_calls` 执行工具。
 
 管理员配置由运行环境提供，不由收到的消息决定。终端发送者固定为 `learner`，在启动前设置：
 

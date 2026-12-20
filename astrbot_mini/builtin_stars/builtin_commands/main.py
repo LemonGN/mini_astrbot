@@ -5,14 +5,42 @@ Main 与 Hello World 的 MyPlugin 都继承 Star，不享有绕过流水线直�
 """
 
 from collections.abc import AsyncGenerator
+from sys import maxsize
 
 from ...api.event import AstrMessageEvent, MessageEventResult, filter
+from ...api.message_components import At, AtAll
 from ...api.provider import ProviderRequest
 from ...api.star import Star
 
 
 class Main(Star):
     """通过公共插件 API 准备纯文本回复或模型请求。"""
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=maxsize - 1)
+    async def handle_empty_mention(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        """识别仅包含一个机器人提及的消息。
+
+        Args:
+            event: 适配器交给流水线的消息事件。
+
+        Yields:
+            只有在消息单独提及当前机器人时，交出一条询问用户需求的回复。
+        """
+        event.record_stage("Main.handle_empty_mention")
+        parts = event.get_messages()
+        bot_id = event.message_obj.self_id
+        # 普通消息也会匹配监听器，但会在这里直接结束，交回默认聊天路径。
+        if not (
+            len(parts) == 1
+            and isinstance(parts[0], At)
+            and not isinstance(parts[0], AtAll)
+            and bot_id
+            and str(parts[0].qq) == bot_id
+        ):
+            return
+        yield event.plain_result("想要问什么呢？")
 
     @filter.command("help")
     async def help(self, event: AstrMessageEvent) -> None:
@@ -25,7 +53,7 @@ class Main(Star):
             event.plain_result(
                 "/help：帮助；/sid：会话信息；/reset：清空历史；/ask 正文：请求模型；/quit：退出。\n"
                 f"已加载命令：{'、'.join('/' + name for name in self.context.commands)}。\n"
-                "普通消息交给当前配置的模型；输入 calc 12 + 30 可观察工具调用。"
+                "普通消息交给当前配置的模型。使用 DeepSeek 时，可以请模型调用 calculate 工具计算 12 + 30。"
             )
         )
 
@@ -65,10 +93,10 @@ class Main(Star):
         Yields:
             有正文时产出 ProviderRequest；缺正文时产出用法提示 MessageEventResult。
         """
-        # 只按第一次空白切开，命令后整个正文作为 prompt；例如 /ask calc 12 + 30 保留完整表达式。
+        # Send all text after the first space as the prompt.
         parts = event.message_str.split(maxsplit=1)
         if len(parts) == 1:
-            yield event.plain_result("用法：/ask 正文，例如 /ask calc 12 + 30。")
+            yield event.plain_result("用法：/ask 正文，例如 /ask 请解释加法。")
             return
         # yield 的是请求数据，不是回答；由 ProcessStage 接收后进入 Agent，插件自己不调用 SDK。
         yield event.request_llm(prompt=parts[1])

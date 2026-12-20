@@ -54,8 +54,7 @@ class AdditionPlugin(Star):
         try:
             # 响应钩子会在流水线发送模型答案之前捕获该答案。
             yield event.request_llm(
-                prompt=f"calc {expression}\n"
-                "请使用 calculate 工具计算上面的加法，最终只输出结果数值，不要解释。"
+                prompt=f"请使用 calculate 工具计算 {expression}，最终只输出结果数值。"
             )
             # 在这里已经由 hook 给 response赋值了
             response = event.get_extra("add.response")
@@ -68,7 +67,7 @@ class AdditionPlugin(Star):
             yield event.plain_result("错误：模型请求失败，无法校验计算结果。")
             return
 
-        # 接受纯数值或等式末尾的结果数值，后者也用于兼容 Mock 的回复。
+        # Accept a bare number or an equation that ends with the result.
         answer = response.completion_text.rsplit("=", 1)[-1].strip()
         try:
             actual = (

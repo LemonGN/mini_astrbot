@@ -1,14 +1,21 @@
 """Verify stage execution, short circuits, and Agent routing from real events."""
 
+# 【第四次调整】验证新增阶段、提前停止、限流、Agent 分流和重复经过的阶段。
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from astrbot_mini.api.message_components import At, BaseMessageComponent, Image, Plain
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot_mini.core.pipeline.rate_limit_check import stage as rate_limit
 from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
 from astrbot_mini.core.platform.sources.web.web_event import WebMessageEvent
-from astrbot_mini.core.star.filter import CommandFilter
+from astrbot_mini.core.star.filter import (
+    CommandFilter,
+    EventMessageType,
+    EventMessageTypeFilter,
+)
 from astrbot_mini.core.star.star_handler import StarHandlerMetadata
 
 TOP_LEVEL = [
@@ -23,6 +30,24 @@ TOP_LEVEL = [
     "RespondStage",
 ]
 ORIGIN = "web:FriendMessage:A"
+TAIL = TOP_LEVEL[-2:]
+SENT_TAIL = [*TAIL, "OnAfterMessageSentEvent"]
+LISTENER = ["StarRequestSubStage", "Main.handle_empty_mention", *TAIL]
+AGENT_TURN = [
+    "AgentRequestSubStage",
+    "InternalAgentSubStage",
+    "AgentSession.run_turn",
+    "NativeAgentSession.execute_turn",
+    "MainAgentSession._prepare_turn",
+    "OnLLMRequestEvent",
+    "ToolLoopAgentRunner.step_until_done",
+    "ToolLoopAgentRunner.step · 第 1 轮",
+    "ToolLoopAgentRunner._native_step",
+    "ToolLoopAgentRunner._recorded_responses",
+    "MainAgentSession.persist_llm_response",
+    "OnLLMResponseEvent",
+    "NativeAgentSession._finish_turn",
+]
 
 
 class StageFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -72,17 +97,113 @@ class StageFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         event = WebMessageEvent(AstrBotMessage("/cascade", "learner", "A"))
         await self.core.scheduler.execute(event)
-        tail = TOP_LEVEL[-2:]
         self.assertEqual(
             event.stage_trace,
-            TOP_LEVEL[:-2]
-            + ["StarRequestSubStage"]
-            + tail
-            + (["AgentRequestSubStage", "InternalAgentSubStage"] + tail) * 2,
+            TOP_LEVEL[:-2] + LISTENER + SENT_TAIL + (AGENT_TURN + SENT_TAIL) * 2 + TAIL,
         )
         self.assertEqual(len(event.updates), 3)
         self.assertIsNone(event.get_result())
         self.assertIsNone(event.get_extra("provider_request"))
+
+    async def test_greeting_matches_native_task_and_delivery_order(self) -> None:
+        """Verify all three tasks and the empty, sent, empty tail sequence."""
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        tasks = {}
+        respond_has_result = []
+
+        class TracedEvent(WebMessageEvent):
+            """Collect the live task and result at each stage entry."""
+
+            def record_stage(self, name: str) -> None:
+                """Capture stage ownership alongside the browser's normal trace.
+
+                Args:
+                    name: Entered stage.
+                """
+                super().record_stage(name)
+                tasks[name] = asyncio.current_task()
+                if name == "RespondStage":
+                    respond_has_result.append(self.get_result() is not None)
+
+        event = TracedEvent(AstrBotMessage("你好", "learner", "A"))
+        await self.core.event_queue.put(event)
+        await self.core.event_queue.put(None)
+        await asyncio.wait_for(self.core.event_bus.dispatch(), timeout=3)
+
+        self.assertTrue(event.completed.is_set())
+        self.assertIsNone(event.error)
+        self.assertEqual(
+            event.stage_trace, TOP_LEVEL[:-2] + LISTENER + AGENT_TURN + SENT_TAIL + TAIL
+        )
+        self.assertEqual(respond_has_result, [False, True, False])
+        self.assertEqual([item["type"] for item in event.updates], ["reply"])
+        self.assertIn("你好", event.updates[0]["text"])
+        event.publish("completed")
+        self.assertEqual(event.updates[-1]["stages"], event.stage_trace)
+
+        message_task = tasks["WakingCheckStage"]
+        turn_task = tasks["NativeAgentSession.execute_turn"]
+        step_task = tasks["ToolLoopAgentRunner._native_step"]
+        self.assertEqual(len({message_task, turn_task, step_task}), 3)
+        for name in ("Main.handle_empty_mention", "AgentSession.run_turn", *SENT_TAIL):
+            self.assertIs(tasks[name], message_task)
+        for name in (
+            "OnLLMRequestEvent",
+            "ToolLoopAgentRunner.step · 第 1 轮",
+            "NativeAgentSession._finish_turn",
+        ):
+            self.assertIs(tasks[name], turn_task)
+        for name in ("ToolLoopAgentRunner._recorded_responses", "OnLLMResponseEvent"):
+            self.assertIs(tasks[name], step_task)
+
+    async def test_single_mention_of_bot_replies_without_using_model(self) -> None:
+        """Exercise the listener with a platform-supplied bot identity."""
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        message = AstrBotMessage("", "learner", "A", message=[At(42)], self_id="42")
+        event = WebMessageEvent(message)
+        await self.core.scheduler.execute(event)
+
+        self.assertIn("Main.handle_empty_mention", event.stage_trace)
+        self.assertNotIn("AgentRequestSubStage", event.stage_trace)
+        self.assertEqual(
+            [item["text"] for item in event.updates], ["[MiniAstrBot] 想要问什么呢？"]
+        )
+
+    async def test_media_segment_reaches_plugin_and_reply_preserves_order(self) -> None:
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        image = Image(url="https://example.com/sample.png")
+        message = AstrBotMessage("", "learner", "A", message=[image])
+        event = WebMessageEvent(message)
+
+        async def reply(event: WebMessageEvent):
+            self.assertEqual(event.get_messages(), [image])
+            self.assertIsInstance(event.get_messages()[0], BaseMessageComponent)
+            yield event.chain_result([At(qq="learner"), image, Plain("收到")])
+
+        self.core.plugin_manager.star_handlers.append(
+            StarHandlerMetadata(
+                reply, [EventMessageTypeFilter(EventMessageType.ALL)], "media"
+            )
+        )
+
+        await self.core.scheduler.execute(event)
+
+        self.assertEqual(
+            [update["text"] for update in event.updates],
+            ["[MiniAstrBot] @learner [Image] 收到"],
+        )
+        self.assertEqual(self.core.conversation_manager.get_history(ORIGIN), [])
+
+    async def test_unhandled_media_stays_out_of_default_text_agent(self) -> None:
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        message = AstrBotMessage("", "learner", "A", message=[Image(file="photo.png")])
+        event = WebMessageEvent(message)
+
+        await self.core.scheduler.execute(event)
+
+        self.assertIn("ProcessStage", event.stage_trace)
+        self.assertNotIn("AgentRequestSubStage", event.stage_trace)
+        self.assertEqual(event.updates, [])
 
     async def test_rate_limit_discard_and_stall(self) -> None:
         """Keep windows session-local and retry a stalled message after expiry."""
@@ -108,7 +229,7 @@ class StageFlowTests(unittest.IsolatedAsyncioTestCase):
         for event in (first, other, stalled):
             self.assertEqual(
                 event.stage_trace,
-                TOP_LEVEL[:-2] + ["StarRequestSubStage"] + TOP_LEVEL[-2:],
+                TOP_LEVEL[:-2] + LISTENER + SENT_TAIL + TAIL,
             )
             self.assertEqual(len(event.updates), 1)
 
@@ -120,8 +241,10 @@ class StageFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             event.stage_trace,
             TOP_LEVEL[:-2]
+            + LISTENER
             + ["AgentRequestSubStage", "ThirdPartyAgentSubStage"]
-            + TOP_LEVEL[-2:],
+            + SENT_TAIL
+            + TAIL,
         )
         self.assertEqual(
             event.updates[0]["text"], "[MiniAstrBot] 第三方 Agent 演示：hello\nworld\n!"
