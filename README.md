@@ -1,13 +1,22 @@
 # Mini AstrBot 2.0：可运行的原理学习版
 
-**2.0 补齐 AstrBot 的 13 个具体 Stage**。先看[执行顺序、配置和断点实验](EVENT_FLOW.md#5-九个顶层阶段与真正的递归)。启动网页后，在「消息时间线」的完成记录里展开「阶段轨迹」，也可以在终端日志中逐行看 `[pipeline]`。输入 `/helloworld` 看多条回复，输入 `/ask 请解释加法` 看插件怎样交给内置 Agent。
+Mini AstrBot 是独立运行的教学版。用一条消息就能跟踪 EventBus 分发、流水线调度、插件执行、Agent 回合和平台发送。项目包含 9 个顶层阶段和 4 个子阶段。
+
+## 快速开始
+
+需要 Python 3.10 或更高版本。在本仓库根目录运行以下 PowerShell 命令，即可用 Mock Provider 在网页上体验流程。
 
 ```powershell
-python -X utf8 main.py --platform terminal --demo  # 在 mini_astrbot 目录执行
-python main.py --version
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform web --provider mock
 ```
 
-白名单、禁用会话、禁用词、限流和 Agent 分支统一在 [data/cmd_config.json](data/cmd_config.json) 设置，修改后重启 Mini。各字段见[阶段设置与实验](EVENT_FLOW.md#阶段设置与实验)。
+在浏览器打开 <http://127.0.0.1:6190>，发送「你好」，再从「消息时间线」的完成记录展开「阶段轨迹」。也可以输入 `/helloworld` 看插件逐条回复，或输入 `/ask 请解释加法` 看插件怎样把请求交给 Agent。
+
+macOS 或 Linux 上用 `python3 -m venv .venv` 创建环境，并用 `.venv/bin/python` 执行安装和启动命令。终端模式传入 `--platform terminal --provider mock`，自动演示传入 `--platform terminal --demo`。
+
+白名单、禁用会话、禁用词、限流和 Agent 分支使用 JSON 配置，修改后重启 Mini。[配置文件](data/cmd_config.json) · [字段与实验](EVENT_FLOW.md#阶段设置与实验)
 
 > **插件开发从 [插件学习指南](PLUGIN_GUIDE.md) 开始。** 当前已支持类型化命令参数、别名与嵌套指令组、权限/消息类型/正则/自定义过滤器、优先级、配置文件、常用生命周期与模型钩子、插件 LLM 工具。三个新例子位于 `data/plugins/commands_lab`、`events_lab`、`llm_lab`。
 >
@@ -15,15 +24,7 @@ python main.py --version
 >
 > 本次插件机制改进及中文注释调整的记录见 [改动总结](PLUGIN_CHANGES.md)。
 >
-> 网页已同步升级为插件学习工作台：可选择目标会话运行四个实验，并查看实际加载的命令、参数、过滤器、钩子与工具。原有并发实验继续保留；更新后请重启 Mini 并刷新页面。
->
-> 终端离线学习：`python -X utf8 mini_astrbot/main.py --platform terminal --provider mock`。网页学习：`python -X utf8 mini_astrbot/main.py --platform web --provider mock`，浏览器访问 `http://127.0.0.1:6190`。升级后先安装 `mini_astrbot/requirements.txt`，其中增加了读取插件 `metadata.yaml` 的 PyYAML。
->
-> 网页并发实验见 [架构学习文档](README_ARCHITECTURE.md#flask-web)。下文保留早期学习记录；当前插件行为、运行命令和简化边界以 [插件学习指南](PLUGIN_GUIDE.md) 为准。当前 CLI 默认网页平台，运行终端或 demo 时请显式加 `--platform terminal`；离线运行请显式加 `--provider mock`。
-
-这个小程序保留 AstrBot 的主要分层和命名：启动器、生命周期、平台适配器、事件总线、流水线、Star 插件、Provider、Agent 和会话历史。
-
-先运行，再带着一条消息读代码。需要 Python 3.10 或更高版本，无须启动原版 AstrBot。默认使用真实 DeepSeek API，也保留无需密钥的离线模拟模式。
+> 网页学习工作台可以选择目标会话、运行插件实验，并查看实际加载的命令、参数、过滤器、钩子和工具。[网页并发实验](README_ARCHITECTURE.md#flask-web)
 
 ## 开源协议与来源
 
@@ -48,27 +49,17 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 ## 1. 安装 SDK 并配置 DeepSeek
 
-在原项目根目录 `D:\study\AstrBot` 执行：
+按快速开始安装依赖后，在同一个 PowerShell 窗口设置密钥。
 
 ```powershell
-python -m venv mini_astrbot/.venv
-& .\mini_astrbot\.venv\Scripts\python.exe -m pip install -r mini_astrbot/requirements.txt
 $env:DEEPSEEK_API_KEY = "你的 DeepSeek API 密钥"
 ```
 
 请替换密钥占位内容。密钥只通过环境变量读取，不写入示例源码，也不会打印在运行日志中。PowerShell 中的这项设置只对当前窗口和它启动的进程生效。
 
-如果当前电脑的 `python` 尚未配置，可以用这台电脑上 Codex 已有的 Python 创建环境，再执行上面的安装和配置命令：
-
-```powershell
-& "$env:USERPROFILE\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" -m venv mini_astrbot/.venv
-```
-
-macOS 或 Linux 对应命令为：
+macOS 或 Linux 使用以下命令。
 
 ```bash
-python3 -m venv mini_astrbot/.venv
-mini_astrbot/.venv/bin/python -m pip install -r mini_astrbot/requirements.txt
 export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 ```
 
@@ -89,7 +80,7 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 在配置好环境变量的同一个 PowerShell 窗口中启动：
 
 ```powershell
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --provider deepseek
 ```
 
 默认选择 DeepSeek，也可以显式添加 `--provider deepseek`。缺少密钥或 SDK 时会提示配置错误，不会悄悄切换到模拟模型。真实聊天会向 DeepSeek 发送当前会话消息并使用账号的 API 额度。
@@ -126,10 +117,10 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 
 ## 3. 离线演示与模拟聊天
 
-先看清运行链路时，可以运行自动演示，无需密钥或 SDK：
+自动演示使用本地 Mock Provider，无需密钥。以下命令在本仓库根目录执行。
 
 ```powershell
-python -X utf8 mini_astrbot/main.py --platform terminal --demo
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --demo
 ```
 
 `--demo` 默认使用模拟 Provider，自动演示命令、普通对话、历史上下文、插件发起模型请求、清空历史、未知命令、空消息和退出，无需访问真实 API。
@@ -137,14 +128,14 @@ python -X utf8 mini_astrbot/main.py --platform terminal --demo
 也可以自己输入消息：
 
 ```powershell
-python -X utf8 mini_astrbot/main.py --platform terminal --provider mock
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --provider mock
 ```
 
 模拟 Provider 会复述用户输入，并在后续回复里提及上一条消息。想观察计算工具的往返，可以使用 DeepSeek 并输入「请使用 calculate 工具计算 12 + 30」。模型返回工具调用后，Agent 才会执行。
 
 如果主动指定 `--demo --provider deepseek`，自动演示也会请求真实 API。日常学习建议先使用默认的离线演示。
 
-上面命令中的 `python` 也可以替换成 `.\mini_astrbot\.venv\Scripts\python.exe`，或当前电脑的 Codex Python 路径。`-X utf8` 让终端重定向输出时也使用 UTF-8。
+`-X utf8` 让终端重定向输出时也使用 UTF-8。
 
 ## 4. 目录与原项目的对应关系
 
@@ -162,7 +153,7 @@ mini_astrbot/
     │   ├── event.py                    # Event, result, and command filter exports / 导出 Event、result 和命令过滤器
     │   └── star.py                     # Star, Context, and register exports / 导出 Star、Context 和 register
     ├── builtin_stars/
-    │   └── builtin_commands/main.py     # /help, /sid, /reset / 内置命令：/help、/sid、/reset
+    │   └── builtin_commands/main.py     # 内置命令和空提及监听器
     └── core/
         ├── initial_loader.py           # Initialize before starting tasks / 启动任务前进行初始化
         ├── core_lifecycle.py           # Create and connect components / 创建并连接各组件
@@ -170,6 +161,7 @@ mini_astrbot/
         ├── event_bus.py                # Consume the event queue / 消费事件队列
         ├── conversation_mgr.py         # Preserve conversation protocol messages / 保存会话协议消息
         ├── message/
+        │   ├── components.py           # 文本、提及、图片等消息段
         │   └── message_event_result.py # Platform-independent reply data / 与平台无关的回复数据
         ├── platform/
         │   ├── manager.py              # Platform manager / 平台管理器
@@ -200,8 +192,12 @@ mini_astrbot/
         │   └── sources/
         │       ├── deepseek_source.py  # Real API calls through AsyncOpenAI / 通过 AsyncOpenAI 进行真实 API 调用
         │       └── mock_source.py      # Deterministic offline responses / 确定性的离线响应
-        └── agent/runners/
-            └── tool_loop_agent_runner.py # Model -> tool -> model / 模型 -> 工具 -> 模型
+        └── agent/
+            ├── event_stream.py         # 逐条交付响应，关闭时回收子任务
+            ├── main_session.py         # 准备请求、运行模型钩子并保存历史
+            ├── native_session.py       # 启动并驱动本地 Agent 回合
+            └── runners/
+                └── tool_loop_agent_runner.py # 逐轮请求模型并执行工具
 ```
 
 ## 5. 第一遍只看启动过程
@@ -234,7 +230,7 @@ TerminalAdapter.run()
   → TerminalMessageEvent.send()：打印结果
 ```
 
-在这些位置打断点，观察 `event.message_obj`、`event.activated_handler`、`event.result` 和 `event.stopped`。
+在这些位置打断点，观察 `event.message_obj`、`event.get_extra("activated_handlers")`、`event.result` 和 `event.stopped`。
 
 `@command("sid")` 在模块导入、类创建时给函数附加元数据。插件管理器随后收集这些函数；它不会在注册时执行命令。真正的调用发生在消息进入 `ProcessStage` 时。
 
@@ -245,7 +241,7 @@ TerminalAdapter.run()
 先以离线模式启动，无须配置 DeepSeek 密钥：
 
 ```powershell
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --provider mock
+& .\.venv\Scripts\python.exe -X utf8 main.py --platform terminal --provider mock
 ```
 
 输入 `/helloworld`，可以看到类似回复：
@@ -267,7 +263,7 @@ bot> [MiniAstrBot] Hello, learner, 你发了 /helloworld!
 | `@filter.command("helloworld")` | 给处理函数附加命令信息，消息到来后进行匹配 |
 | `event.get_sender_name()` | 读取终端示例的发送者名称 `learner` |
 | `event.message_str` | 读取当前消息文本 |
-| `event.get_messages()` | 读取简化的消息链，这里只有纯文本列表 |
+| `event.get_messages()` | 读取按顺序排列的消息段，例如 `Plain` 和 `At` |
 | `yield event.plain_result(...)` | 产出回复结果，让框架继续执行装饰和发送 |
 | `terminate()` | 退出时自动等待它执行，然后关闭模型客户端 |
 
@@ -289,23 +285,21 @@ PluginManager 扫描 data/plugins/*/main.py
 
 建议在 `star_manager.py`、插件的 `initialize()`、`helloworld()`、`terminate()` 和 `RespondStage.process()` 打断点。特别观察：导入和注册命令时不会执行 `helloworld()`，真正的执行发生在消息匹配以后；`yield` 产出结果时，也没有在插件函数里直接打印机器人回复。
 
-这个移植保留了原示例的主要写法，调整了导入前缀、类型标注和英文注释、日志。Mini 只读取 `@register` 的元数据，不解析原插件的 `metadata.yaml`；目前只实现命令和纯文本结果，也不提供完整 AstrBot API 兼容或热重载。修改插件后需要重新启动程序。
+这个移植使用 Mini 的插件接口。插件管理器读取可选的 `metadata.yaml`，并收集装饰器声明的命令、监听器、钩子和工具。修改插件源码后需要重新启动程序。
 
 ## 8. 第四遍跟踪普通聊天和计算
 
-普通聊天：
+用默认的本地 Agent 配置和 Mock Provider 发送「你好」。事件经由 EventBus 和六个前置阶段进入 `ProcessStage`，此后会在三个任务之间传递。
 
-```text
-ProcessStage
-  → Main.handle_empty_mention：普通消息在此直接结束，生成一次空的下游检查
-  → InternalAgentSubStage：创建 MainAgentSession，消费回复
-  → AgentSession.run_turn()：提供启动回合任务的响应流
-  → NativeAgentSession.execute_turn()：准备历史和 user 消息，逐轮运行 Runner.step()
-  → ToolLoopAgentRunner._native_step()：在独立任务里请求模型、执行工具或保存最终回复
-  → NativeAgentSession._finish_turn()：把最终响应交还流水线
-  → 设置结果 → 装饰 → 发送
-  → ProcessStage 耗尽后，顺序进入一次装饰和发送，已清空的结果不会再次发送
-```
+| 任务 | 执行顺序 |
+| --- | --- |
+| T1 消息任务 | `PipelineScheduler.execute()` → `StarRequestSubStage` → `Main.handle_empty_mention` → 第一次尝试装饰和发送 → `AgentRequestSubStage` → `InternalAgentSubStage` → `AgentSession.run_turn()` |
+| T2 回合任务 | `NativeAgentSession.execute_turn()` → `MainAgentSession._prepare_turn()` 运行请求钩子 → `step_until_done()` → 第一轮 `step()`，启动 T3 |
+| T3 单步任务 | `_native_step()` → `_recorded_responses()` 请求 Provider → `persist_llm_response()` 运行响应钩子并保存历史 |
+| T2 回合任务继续 | `_finish_turn()` 把最终响应交回 T1 |
+| T1 消息任务继续 | 装饰回复 → 发送 → 运行发送后钩子 → 处理阶段耗尽后，再尝试一次装饰和发送 |
+
+`ResultDecorateStage` 和 `RespondStage` 各进入三次。第一次是内置监听器处理普通文本时交出的空信号，第二次有模型回复并实际发送，第三次是 `ProcessStage` 耗尽后顺序访问下游，此时结果已经清理。网页的「阶段轨迹」按进入顺序保留重复项。可以对照 [事件流学习指南](EVENT_FLOW.md#10-agent-与工具模型请求如何返回插件) 和 [「你好」的回归测试](tests/test_stages.py)。
 
 计算请求：
 
@@ -318,17 +312,17 @@ ProcessStage
   → 保存完整消息记录 → 发送最终回复
 ```
 
-离线演示输出的关键片段（真实模型也可能连续请求多个工具）：
+如果 DeepSeek 选择调用计算工具，终端会出现类似日志。
 
 ```text
 [agent] Step 1/4: requesting model response.
-[tool] Requested calculate: '12 + 30'
+[tool] Requested calculate
 [tool] Result: 12 + 30 = 42
 [agent] Step 2/4: requesting model response.
 [agent] Final reply received; agent loop completed.
 ```
 
-Provider 负责请求模型并转换响应，Agent 负责执行工具和继续循环。DeepSeek Provider 使用 `AsyncOpenAI` 调用 `chat.completions.create()`；模拟 Provider 用前缀规则替代真实模型的决定。
+Provider 负责请求模型并转换响应，Agent 负责执行工具和继续循环。DeepSeek Provider 使用 `AsyncOpenAI` 调用 `chat.completions.create()`。Mock Provider 复述输入并演示历史读取。
 
 重点观察三种消息：`user` 是用户输入，带 `tool_calls` 的 `assistant` 是模型的工具请求，带 `tool_call_id` 的 `tool` 是对应工具结果。模型响应可能一次包含多个工具请求，Agent 会逐个执行并回传结果。
 
@@ -338,18 +332,17 @@ Provider 负责请求模型并转换响应，Agent 负责执行工具和继续�
 
 | 原项目 | 本示例 |
 | --- | --- |
-| 多种聊天平台 | 一个终端适配器，文本输入输出 |
+| 多种聊天平台 | 终端适配器和 Flask 网页适配器 |
 | 按消息来源选择配置和流水线 | 一个配置、一条流水线 |
-| 消息处理可并发，内置 Agent 使用会话锁 | 逐条处理，无须会话锁 |
-| 平台 SDK 异步等待网络输入 | 上一条处理完成后，同步等待终端输入 |
-| 完整消息链和多媒体 | 字符串消息和文本结果 |
-| 多阶段、支持异步生成器的洋葱模型 | 四个阶段，支持插件逐次 `yield` 结果后运行后续阶段，省略复杂钩子调度 |
-| 插件目录扫描、多种过滤器、事件钩子 | 加载内置插件，并扫描独立插件目录；只匹配命令，支持初始化和销毁 |
+| 消息处理可并发，内置 Agent 使用会话锁 | EventBus 按统一会话标识加锁。同一会话顺序处理，不同会话可并发 |
+| 完整消息链和多媒体 | 消息段和文本展示，支持传递提及、引用、图片和录音等结构 |
+| 多阶段、支持异步生成器的流水线 | 9 个顶层阶段、4 个子阶段，按插件和 Agent 的产出递归执行下游 |
+| 插件目录扫描、多种过滤器、事件钩子 | 扫描插件目录，支持命令、正则、消息类型、权限、常见事件钩子和插件工具 |
 | 多家真实模型服务、MCP 等 | DeepSeek Provider、离线模拟 Provider 和计算工具 |
 | 数据库、压缩策略 | 内存保存完整对话协议消息，不压缩或持久化 |
-| WebUI、白名单、限流、知识库、定时任务 | 暂时省略，集中观察消息处理主线 |
+| WebUI 和运行策略 | 本地学习工作台，白名单、会话禁用、关键词拦截和限流通过 JSON 配置 |
 
-终端输入同步阻塞只适合本示例：输入时上一条消息已处理完成，也没有其他后台任务需要持续运行。真实平台应通过异步 SDK 或异步 I/O 接收消息。计算工具仅接受两个数的四则运算，例如 `-3.5 * 2`；复合表达式暂不支持。
+终端在上一条消息处理完后读取下一条输入。可以用网页的多会话面板观察并发。计算工具接受两个数的四则运算，例如 `-3.5 * 2`。
 
 ## 10. 三个小练习
 
@@ -362,7 +355,7 @@ Provider 负责请求模型并转换响应，Agent 负责执行工具和继续�
 ## 11. 运行行为验证
 
 ```powershell
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 -m unittest discover -s mini_astrbot/tests -v
+& .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
 ```
 
-测试使用 `unittest`，验证命令绕过模型、历史与清空、工具调用及无效表达式处理、空事件停止和正常退出。API 协议测试使用本地模拟响应，不请求真实 DeepSeek、不需要真实密钥，也不消耗 API 额度；运行 SDK 相关测试前仍需安装 `requirements.txt`。无需加载原版 AstrBot 的依赖。
+测试覆盖三层任务的执行顺序、三次进入发送阶段时的结果状态、插件回复、会话历史、工具调用和取消清理。安装 `requirements.txt` 后即可运行，API 协议用例使用本地模拟响应。
