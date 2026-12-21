@@ -26,6 +26,13 @@ macOS 或 Linux 上用 `python3 -m venv .venv` 创建环境，并用 `.venv/bin/
 >
 > 网页学习工作台可以选择目标会话、运行插件实验，并查看实际加载的命令、参数、过滤器、钩子和工具。[网页并发实验](README_ARCHITECTURE.md#flask-web)
 
+## 第四次调整
+
+- **流水线**。顶层阶段从 4 个增加到 9 个，在唤醒检查和业务处理之间加入白名单、会话状态、限流、内容安全和预处理。进入 `ProcessStage` 后，先处理匹配的插件，再按条件进入 Agent 分支。[阶段顺序](astrbot_mini/core/pipeline/stage_order.py) · [流水线配置](data/cmd_config.json)
+- **两类消息对象**。平台收到的文本、提及、引用和图片等由 `BaseMessageComponent` 的子类表示，插件可以通过 `event.get_messages()` 读取，并用 `event.chain_result(...)` 构造回复。发给模型的历史、工具请求和工具结果由 Agent 的 `Message` 表示。[平台消息段](astrbot_mini/core/message/components.py) · [模型消息](astrbot_mini/core/agent/message.py)
+- **Agent 分层任务**。消息任务 T1 运行流水线并发送回复。`AgentSession.run_turn()` 启动 T2 负责本次 Agent 回合，Runner 每轮创建一个 T3 执行单步模型请求与工具处理。如果模型在工具调用前给出可发送的正文，Agent 可以先交给 T1 发送，再继续处理该轮工具。[三个任务的执行顺序](#8-第四遍跟踪普通聊天和计算)
+- **阶段轨迹**。终端日志和 WebUI 时间线按实际进入顺序保留阶段名称及重复项。以私聊「你好」产生一条普通回复为例，装饰和发送阶段各进入三次，只有携带模型回复的那一次实际发送。[事件流指南](EVENT_FLOW.md) · [回归测试](tests/test_stages.py)
+
 ## 开源协议与来源
 
 本项目采用 **GNU Affero General Public License v3.0 或后续版本（AGPL-3.0-or-later）**，完整条款见 [LICENSE](LICENSE)。在遵守该协议的前提下，你可以使用、修改和再分发本项目。
