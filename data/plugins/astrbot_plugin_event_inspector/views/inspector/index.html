@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>事件追踪</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <h1>事件追踪</h1>
+      </div>
+      <span id="status" role="status">连接中</span>
+      <div class="spacer"></div>
+      <select id="mode" aria-label="采集内容" title="切换后对新事件生效">
+        <option value="basic">仅耗时</option>
+        <option value="standard">耗时 + 字段</option>
+        <option value="full" selected>完整追踪 · 含上下文</option>
+      </select>
+      <button id="capture" class="primary" disabled>开始追踪</button>
+      <button id="clear" disabled>清空</button>
+    </header>
+    <div id="warning" role="alert" hidden></div>
+    <main>
+      <aside>
+        <div class="filters">
+          <div class="line">
+            <h2>消息事件 <span id="count"></span></h2>
+            <button id="reset" class="link">重置筛选</button>
+          </div>
+          <input
+            type="search"
+            id="search"
+            aria-label="搜索消息、用户 ID、群组 ID、昵称、插件、钩子"
+            placeholder="搜索消息、ID、昵称、插件或钩子"
+          />
+          <div class="pair">
+            <select id="user" aria-label="按用户 ID 分类"></select>
+            <select id="group" aria-label="按群组 ID 分类"></select>
+            <select id="platform" aria-label="按平台筛选"></select>
+            <select id="filter" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="running">处理中</option>
+              <option value="ok">完成</option>
+              <option value="stopped">已拦截</option>
+              <option value="error">异常</option>
+              <option value="cancelled">已取消</option>
+              <option value="llm">有模型请求</option>
+              <option value="tools">有工具调用</option>
+              <option value="hooks">有钩子调用</option>
+            </select>
+          </div>
+          <div class="line subtle">
+            <span id="matches"></span
+            ><select id="sort" aria-label="事件排序">
+              <option value="time">最新优先</option>
+              <option value="duration">耗时最长</option>
+            </select>
+          </div>
+        </div>
+        <nav id="events" aria-label="事件列表"></nav>
+      </aside>
+      <article id="work">
+        <section id="empty">
+          <div class="ghost-chart" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          <h2 id="empty-title">正在连接 AstrBot</h2>
+          <p id="empty-hint"></p>
+        </section>
+        <section id="trace" hidden>
+          <div class="summary">
+            <div class="line"><strong id="subject"></strong><span id="total"></span></div>
+            <div id="meta"></div>
+          </div>
+          <div class="toolbar">
+            <select id="layout" aria-label="树层级">
+              <option value="execution">执行树</option>
+              <option value="logical">触发关系</option>
+            </select>
+            <label class="helpers" title="显示调度器递归、call_handler 等框架内部调用">
+              <input type="checkbox" id="helpers" />显示框架辅助函数
+            </label>
+            <div class="actions">
+              <button id="expand">展开全部</button><button id="collapse">折叠</button>
+            </div>
+            <div class="actions reference">
+              <button id="pin" disabled>设为基准</button>
+              <button id="unpin" aria-label="清除基准" hidden></button>
+            </div>
+            <div class="actions zoom">
+              <button id="out" title="缩小时间轴" aria-label="缩小时间轴">−</button>
+              <button id="fit" title="恢复完整时间轴">100%</button>
+              <button id="in" title="放大时间轴" aria-label="放大时间轴">+</button>
+            </div>
+            <div id="legend">
+              <span><i class="active"></i>执行</span>
+              <span><i class="child"></i>子调用</span>
+              <span><i class="pause"></i>yield 暂停</span>
+              <span><i class="wait"></i>异步等待</span>
+              <span id="hint">折叠后显示子树执行并集</span>
+            </div>
+          </div>
+          <div id="timeline"></div>
+          <div
+            id="divider"
+            tabindex="0"
+            role="separator"
+            aria-label="调整详情高度"
+            aria-orientation="horizontal"
+          ></div>
+          <div id="details">
+            <div class="line detail-title">
+              <strong id="node"></strong><button id="maximize" class="link">放大面板</button>
+            </div>
+            <div id="tabs"></div>
+            <div id="panel"></div>
+          </div>
+        </section>
+      </article>
+    </main>
+    <dialog id="confirm">
+      <h2>清空追踪记录？</h2>
+      <p>将停止追踪并删除所有已保存和正在记录的事件。</p>
+      <form method="dialog">
+        <button value="cancel">取消</button><button class="danger" value="clear">停止并清空</button>
+      </form>
+    </dialog>
+    <script src="./mini.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

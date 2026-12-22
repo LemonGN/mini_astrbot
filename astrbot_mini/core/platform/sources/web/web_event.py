@@ -8,7 +8,8 @@ from threading import Lock
 from time import perf_counter
 from typing import Any
 
-from ....message.message_event_result import MessageEventResult
+from ....message.components import Image
+from ....message.message_event_result import MessageChain, MessageEventResult
 from ...astr_message_event import AstrMessageEvent
 
 
@@ -30,12 +31,24 @@ class WebMessageEvent(AstrMessageEvent):
     update_lock: Lock = field(default_factory=Lock, repr=False)
     submitted_at: float = field(default_factory=perf_counter)
 
-    def publish(self, kind: str, text: str | None = None) -> None:
+    def __post_init__(self) -> None:
+        """用网页请求标识关联浏览器提交和事件追踪。"""
+        if self.request_id:
+            self.trace.trace_id = self.request_id
+
+    def publish(
+        self,
+        kind: str,
+        text: str | None = None,
+        *,
+        parts: list[dict[str, str]] | None = None,
+    ) -> None:
         """按实际发生顺序追加入队、回复或完成通知。
 
         Args:
             kind: 浏览器能够识别的通知类型。
             text: 回复正文；入队和完成通知中省略此字段。
+            parts: 含可显示图片时提供的有序消息段。
         """
         update = {
             "type": kind,
@@ -45,6 +58,8 @@ class WebMessageEvent(AstrMessageEvent):
         }
         if text is not None:
             update["text"] = text
+        if parts is not None:
+            update["parts"] = parts
         if kind == "completed":
             update["error"] = self.error
             update["stopped"] = self.is_stopped()
@@ -59,4 +74,34 @@ class WebMessageEvent(AstrMessageEvent):
         Args:
             result: RespondStage 提供的已装饰回复。
         """
-        self.publish("reply", result.get_plain_text(with_other_comps_mark=True))
+        parts = []
+        has_image = False
+        for segment in result.chain:
+            if (
+                isinstance(segment, Image)
+                and segment.url
+                and segment.url.startswith(
+                    (
+                        "https://",
+                        "http://",
+                        "data:image/png;base64,",
+                        "data:image/jpeg;base64,",
+                        "data:image/gif;base64,",
+                        "data:image/webp;base64,",
+                    )
+                )
+            ):
+                parts.append({"type": "image", "url": segment.url})
+                has_image = True
+            else:
+                text = MessageChain([segment]).get_plain_text(
+                    with_other_comps_mark=True
+                )
+                parts.append({"type": "text", "text": text})
+        # 用户可见图片保持消息链顺序。旧消息仍可使用 text 字段展示。
+        self.publish(
+            "reply",
+            result.get_plain_text(with_other_comps_mark=True),
+            parts=parts if has_image else None,
+        )
+        self._has_send_oper = True

@@ -16,6 +16,7 @@ def ensure_builtin_stages_registered() -> None:
     """【第二阶段新增】导入所有内置阶段模块，触发类注册装饰器。"""
     for module in (
         "waking_check",
+        # 【第四次调整】导入新增的五个顶层阶段并触发注册。
         "whitelist_check",
         "session_status_check",
         "rate_limit_check",

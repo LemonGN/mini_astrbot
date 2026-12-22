@@ -1,9 +1,4 @@
-"""Agent 执行器：管理本地回合任务，逐轮请求模型并执行工具。
-
-循环和完整协议历史在第一阶段就存在；【第二阶段调整】不再内置计算代码，
-而是持有可注入的 FunctionTool 名称索引，Provider 接收的也变为工具定义列表。
-任务、响应通道和消息历史都归本轮所有，因此不同会话可以共享 Runner。
-"""
+"""【第四次调整】每个回合使用独立的执行器，模型和工具通过单步事件流报告进度。"""
 
 from __future__ import annotations
 
@@ -11,199 +6,195 @@ import json
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from ...provider.entities import LLMResponse
 from ...provider.provider import Provider
+from ...star.star_handler import EventType
 from ...tools.calculate import CALCULATE_TOOL
-from ..event_stream import EmitResponse, run_response_task
+from ..event_stream import AgentEventStream
+from ..events import (
+    MessageCompleted,
+    PlainOutput,
+    RequestFinished,
+    RequestStarted,
+    RunnerEventPayload,
+    RuntimeErrorInfo,
+    ToolFinished,
+    ToolRejected,
+    ToolStarted,
+    TurnStatus,
+)
 from ..message import Message
-from ..tool import FunctionTool, current_event
+from ..run_context import ContextWrapper
+from ..tool import FunctionTool
 
 if TYPE_CHECKING:
-    from ...platform.astr_message_event import AstrMessageEvent
-    from ..native_session import NativeAgentSession
+    from ...star.star_manager import PluginManager
 
 logger = logging.getLogger(__name__)
 
 
 class ToolLoopAgentRunner:
-    """驱动有限次数的模型请求，并按模型返回的工具名称调用已注册实现。"""
+    """在一个回合内逐步请求模型、执行工具，并保留最终的模型响应。"""
+
+    MAX_STEPS_REACHED_PROMPT = (
+        "工具调用轮次已用完。请停止调用工具，总结已有结果和未完成的工作。"
+    )
 
     def __init__(
         self,
         provider: Provider,
         tools: list[FunctionTool] | None = None,
         plugin_tools: list[FunctionTool] | None = None,
+        *,
+        run_context: ContextWrapper | None = None,
+        plugin_manager: PluginManager | None = None,
     ) -> None:
-        """注入 Provider 与工具集合，避免执行器依赖具体模型或工具业务。
+        """为本次请求建立独立的工具索引和事件流。
 
         Args:
-            provider: 实现统一 text_chat 接口的模型服务。
-            tools: 【第二阶段新增参数】None 使用默认计算工具，空列表表示禁用工具。
-            plugin_tools: 由插件管理器持有并维护的工具注册表。
+            provider: 可以由多个回合共享的模型服务。
+            tools: 内置工具，None 使用默认计算工具，显式传入空列表可禁用它。
+            plugin_tools: 当前可用的插件工具。
+            run_context: 本轮输入和可追加的协议消息。
+            plugin_manager: 负责分派最终响应钩子的插件管理器。
 
         Raises:
-            ValueError: 不同工具声明了相同的名称。
+            ValueError: 工具名称重复。
         """
         self.provider = provider
-        # 【第二阶段新增】工具注册表按名称索引，可注入新工具，Runner 无须知道每个工具的具体业务。
+        self.plugin_manager = plugin_manager
+        self.run_context = run_context or ContextWrapper()
+        self.final_llm_resp: LLMResponse | None = None
+        self._events = AgentEventStream[RunnerEventPayload]()
         self.tools: dict[str, FunctionTool] = {}
-        # 【第三次调整】构造函数新增 plugin_tools 参数，引用插件管理器的工具列表。
-        self.plugin_tools = plugin_tools if plugin_tools is not None else []
-        # None 表示使用默认计算工具；显式传 [] 表示禁用工具。不能用 tools or 默认值混淆这两种情况。
-        # 注意： 下面这一行的写法, 使用了三元表达式， 并且， 这个括号可以去掉。
-        for tool in tools if tools is not None else [CALCULATE_TOOL]:  # 注册工具
+        builtin = tools if tools is not None else [CALCULATE_TOOL]
+        for tool in [*builtin, *(plugin_tools or [])]:
             if tool.name in self.tools:
                 raise ValueError(f"Duplicate tool: {tool.name}")
             self.tools[tool.name] = tool
 
+    @property
+    def model(self) -> str:
+        """读取本轮模型名称。测试用服务以类名标识。"""
+        config = getattr(self.provider, "config", None)
+        return getattr(config, "deepseek_model", None) or type(self.provider).__name__
+
     async def run(self, messages: list[Message], max_steps: int = 4) -> LLMResponse:
-        """Run the tool loop and return only its final response.
+        """供直接调用执行器的代码使用，消费同一个事件流并取回最终响应。
 
         Args:
-            messages: Conversation to extend with assistant and tool messages.
-            max_steps: Maximum number of model requests.
+            messages: 会原地追加回复和工具结果的协议消息。
+            max_steps: 允许使用工具的轮数。
 
         Returns:
-            The final response or the step limit notice.
+            本轮最终响应。
 
         Raises:
-            ValueError: The model request budget is smaller than one.
-            RuntimeError: The provider fails or the loop ends without a final response.
+            RuntimeError: 模型没有给出最终回复。
         """
-        async with aclosing(self.iter_responses(messages, max_steps)) as responses:
-            async for response in responses:
-                if not response.tool_calls:
-                    return response
-        raise RuntimeError("Agent ended without a final response.")
-
-    def iter_responses(
-        self, messages: list[Message], max_steps: int = 4
-    ) -> AsyncGenerator[LLMResponse, None]:
-        """直接迭代模型响应，供只需要 Runner 的调用方使用。
-
-        Args:
-            messages: 会被原地追加 assistant 与 tool 消息的本轮历史。
-            max_steps: 本轮最多请求模型的次数。
-
-        Returns:
-            逐轮交出响应的异步生成器。
-        """
-        return self.step_until_done(messages, max_steps)
+        self.run_context.messages = messages
+        self.run_context.run_end_reason = None
+        self.final_llm_resp = None
+        async with aclosing(self.step_until_done(max_steps)) as responses:
+            async for _ in responses:
+                pass
+        if self.final_llm_resp is None:
+            raise RuntimeError("Agent 结束时没有最终回复。")
+        return self.final_llm_resp
 
     async def step_until_done(
-        self,
-        messages: list[Message],
-        max_steps: int,
-        *,
-        session: NativeAgentSession | None = None,
-    ) -> AsyncGenerator[LLMResponse, None]:
-        """循环执行单步，直到得到最终回复、事件停止或达到步数上限。
+        self, max_step: int
+    ) -> AsyncGenerator[RunnerEventPayload, None]:
+        """在回合任务 T2 中逐轮驱动单步任务 T3。
 
         Args:
-            messages: 已有历史加当前 user 消息，会被原地追加 assistant 与 tool 消息。
-            max_steps: 最多请求模型的次数。
-            session: 本轮会话，提供事件和最终响应的提交入口。
+            max_step: 允许使用工具的轮数，耗尽后额外请求一次无工具的总结。
 
         Yields:
-            每次模型请求的响应，或者达到上限时生成的结束提示。
+            每一步发布的模型请求、工具执行和完整消息事件。
 
         Raises:
-            ValueError: max_steps 小于一，或存在重名工具。
+            ValueError: 轮数上限小于一。
         """
-        if max_steps < 1:
-            raise ValueError("max_steps must be at least one.")
-        event = session.event if session is not None else None
+        if max_step < 1:
+            raise ValueError("max_step must be at least one.")
+        event = self.run_context.context.event if self.run_context.context else None
         if event is not None:
             event.record_stage("ToolLoopAgentRunner.step_until_done")
-        # 每个回合单独合并可见工具，避免并发会话往共享 Runner 里写入回合状态。
-        tools = dict(self.tools)
-        for tool in self.plugin_tools:
-            if tool.name in tools:
-                raise ValueError(f"Duplicate tool: {tool.name}")
-            tools[tool.name] = tool
-        for step_number in range(1, max_steps + 1):
+        for index in range(max_step + 1):
+            if event is not None and event.is_stopped():
+                return
+            if index == max_step:
+                # 原版在预算用完后撤掉工具，让模型结合此前的工具结果写出总结。
+                self.run_context.run_end_reason = "max_steps"
+                self.run_context.messages.append(
+                    Message(role="user", content=self.MAX_STEPS_REACHED_PROMPT)
+                )
+                logger.warning("[agent] 已达工具轮数上限，正在请求最终总结。")
+            else:
+                logger.info(
+                    "[agent] 第 %s/%s 轮，正在请求模型响应。", index + 1, max_step
+                )
             if event is not None:
-                if event.is_stopped():
-                    return
-                event.record_stage(f"ToolLoopAgentRunner.step · 第 {step_number} 轮")
-            logger.info(
-                "[agent] Step %s/%s: requesting model response.", step_number, max_steps
-            )
-            async with aclosing(self.step(messages, tools, session)) as responses:
-                async for response in responses:
-                    final = not response.tool_calls
-                    yield response
-                    if final:
-                        return
+                event.record_stage(f"ToolLoopAgentRunner.step · 第 {index + 1} 轮")
+            async with aclosing(self.step()) as responses:
+                async for payload in responses:
+                    yield payload
+            if self.final_llm_resp is not None:
+                return
 
-        if event is not None and event.is_stopped():
-            return
-        # 达到上限后不再请求模型；补入明确的 assistant 提示，保证调用方仍得到可展示的结束文本。
-        limit_message = (
-            "Agent 已达到最大模型调用次数，请缩短任务或增加 max_agent_steps。"
-        )
-        messages.append(
-            Message(role="assistant", content=limit_message, reasoning_content="")
-        )
-        response = LLMResponse(completion_text=limit_message, reasoning_content="")
-        if session is not None:
-            await session.persist_llm_response(response)
-        yield response
+    async def step(self) -> AsyncGenerator[RunnerEventPayload, None]:
+        """通过 AgentEventStream 启动一次单步任务。
 
-    def step(
-        self,
-        messages: list[Message],
-        tools: dict[str, FunctionTool],
-        session: NativeAgentSession | None,
-    ) -> AsyncGenerator[LLMResponse, None]:
-        """为当前一步建立响应流，消费时启动独立的单步任务。
-
-        Args:
-            messages: 本轮的协议消息列表。
-            tools: 本轮可用工具的名称索引。
-            session: 本轮会话。直接使用 Runner 时可以省略会话。
-
-        Returns:
-            交付这一步模型响应的异步生成器。
+        Yields:
+            当前步骤产生的运行事件。没有正文的工具请求也会产生请求和工具事件。
         """
-        return run_response_task(
-            partial(self._native_step, messages=messages, tools=tools, session=session),
-            name="ToolLoopAgentRunner._native_step",
-        )
+        async with aclosing(self._events.run(self._native_step())) as responses:
+            async for payload in responses:
+                yield payload
+            # 和原版一样，最终正文由 step 在单步任务正常结束后发布一次。
+            if self.final_llm_resp and self.final_llm_resp.completion_text:
+                yield MessageCompleted(
+                    content=(PlainOutput(self.final_llm_resp.completion_text),)
+                )
 
-    async def _native_step(
-        self,
-        emit: EmitResponse,
-        *,
-        messages: list[Message],
-        tools: dict[str, FunctionTool],
-        session: NativeAgentSession | None,
-    ) -> LLMResponse | None:
-        """在单步任务中请求模型，交付中间响应并执行工具。
+    async def _native_step(self) -> AsyncGenerator[RunnerEventPayload, None]:
+        """在 T3 请求一次模型，按调用 ID 追加工具结果，或执行最终回复钩子。
 
-        Args:
-            emit: 等待上游确认的中间响应回调。
-            messages: 本轮的协议消息列表。
-            tools: 本轮可用工具的名称索引。
-            session: 本轮会话，可用于检查停止状态和提交最终响应。
-
-        Returns:
-            模型给出最终回复时返回响应。需要下一轮模型调用时返回 None。
+        Yields:
+            携带工具调用的中间正文或工具拒绝事件。其余事件由内层方法写入同一个事件流。
         """
-        event = session.event if session is not None else None
+        context = self.run_context.context
+        event = context.event if context else None
         if event is not None:
             event.record_stage("ToolLoopAgentRunner._native_step")
-        response = await self._recorded_responses(messages, tools, event)
+        messages = self.run_context.messages
+        tools = (
+            []
+            if self.run_context.run_end_reason == "max_steps"
+            else list(self.tools.values())
+        )
+        # 保留原版逐项消费响应的边界。Mini 当前的非流式 Provider 只交出一项。
+        response = None
+        async for recorded in self._recorded_responses(messages, tools):
+            response = recorded
+        if response is None:
+            raise RuntimeError("模型请求没有返回响应。")
+        if event is not None and event.is_stopped():
+            return
+        if response.tool_calls and self.run_context.run_end_reason == "max_steps":
+            raise RuntimeError("模型在总结阶段仍请求调用工具。")
         assistant = Message(
             role="assistant",
             content=response.completion_text,
             reasoning_content=response.reasoning_content,
         )
         if response.tool_calls:
-            # 把结构化调用写进 assistant 消息，工具实参按 Provider 协议编码成 JSON 字符串。
+            # 保留模型生成的调用 ID，下一轮模型要靠它把结果和请求对应起来。
             assistant.tool_calls = [
                 {
                     "id": call.id,
@@ -217,69 +208,125 @@ class ToolLoopAgentRunner:
             ]
         messages.append(assistant)
         if not response.tool_calls:
-            logger.info("[agent] Final reply received; agent loop completed.")
-            if session is not None and not session.event.is_stopped():
-                await session.persist_llm_response(response)
-            return response
+            self.final_llm_resp = response
+            if self.plugin_manager is not None and event is not None:
+                event.record_stage("OnLLMResponseEvent")
+                await self.plugin_manager.call_event(
+                    EventType.OnLLMResponseEvent, event, response
+                )
+                if event.is_stopped():
+                    return
+                assistant.content = response.completion_text
+            logger.info("[agent] 收到最终回复，工具循环结束。")
+            return
 
-        if event is not None and event.is_stopped():
-            return None
-        await emit(response)
-
-        # 每个请求按调用 ID 写入一条 tool 消息，下一轮模型才能把结果和请求对应起来。
+        # 正文可以和工具请求同时出现。T2 将正文发布到回合日志，T1 独立读取并发送。
+        if response.completion_text:
+            yield MessageCompleted(content=(PlainOutput(response.completion_text),))
         for call in response.tool_calls:
             if event is not None and event.is_stopped():
                 return
-            logger.info("[tool] Requested %s", call.name)
-            tool = tools.get(call.name)
+            logger.info("[tool] 模型请求调用工具 %s。", call.name)
+            tool = self.tools.get(call.name)
             if tool is None:
                 result = "错误：未知工具。"
+                yield ToolRejected(
+                    call.id,
+                    call.name,
+                    call.arguments,
+                    RuntimeErrorInfo("unknown_tool", result),
+                    (PlainOutput(result),),
+                )
             else:
-                try:
-                    if tool.takes_event:
-                        tool_event = event if event is not None else current_event.get()
-                        if tool_event is None:
-                            raise RuntimeError(
-                                "Plugin tools require an active message event."
-                            )
-                        # 只在调用插件工具期间绑定事件，不把绑定带到响应钩子上。
-                        token = current_event.set(tool_event)
-                        try:
-                            result = await tool.handler(tool_event, **call.arguments)
-                        finally:
-                            current_event.reset(token)
-                    else:
-                        result = await tool.handler(**call.arguments)
-                    if not isinstance(result, str):
-                        raise TypeError("Tool handlers must return text.")
-                # 普通工具异常转成模型可读的结果。任务取消会直接向上传播。
-                except Exception as exc:
-                    logger.warning(
-                        "[tool] %s failed: %s", call.name, type(exc).__name__
-                    )
-                    result = (
-                        f"错误：工具 {call.name} 执行失败（{type(exc).__name__}）。"
-                    )
-            logger.info("[tool] Result: %s", result)
+                # 工具可以逐项交出结果，同一次调用只写入一条对应的 tool 消息。
+                outputs = []
+                async for item in self._recorded_tool_results(
+                    tool, call.id, call.arguments
+                ):
+                    outputs.append(item)
+                result = "".join(outputs)
+            logger.info("[tool] 工具处理结果：%s", result)
             messages.append(Message(role="tool", content=result, tool_call_id=call.id))
-        return None
 
-    async def _recorded_responses(
-        self,
-        messages: list[Message],
-        tools: dict[str, FunctionTool],
-        event: AstrMessageEvent | None,
-    ) -> LLMResponse:
-        """记录这次 Provider 请求的入口，并等待归一化后的模型响应。
+    async def _recorded_tool_results(
+        self, tool: FunctionTool, call_id: str, arguments: dict
+    ) -> AsyncGenerator[str, None]:
+        """记录一次实际工具执行的起止。
 
         Args:
-            messages: 发给 Provider 的协议消息。
-            tools: 本次请求可用的工具索引。
-            event: 用于记录请求阶段的原始事件。
+            tool: 已匹配的工具。
+            call_id: 模型指定的调用 ID。
+            arguments: 模型提供的实参。
 
-        Returns:
-            Provider 解析后的单次模型响应。
+        Yields:
+            用于下一轮模型请求的工具结果。
         """
-        if event is not None:
-            event.record_stage("ToolLoopAgentRunner._recorded_responses")
-        return await self.provider.text_chat(messages, tools=list(tools.values()))
+        execution_id = uuid4().hex
+        await self._events.emit(
+            ToolStarted(execution_id, call_id, tool.name, arguments)
+        )
+        error = None
+        try:
+            if tool.takes_event:
+                context = self.run_context.context
+                if context is None:
+                    raise RuntimeError("插件工具需要消息事件。")
+                result = await tool.handler(context.event, **arguments)
+            else:
+                result = await tool.handler(**arguments)
+            if not isinstance(result, str):
+                raise TypeError("工具必须返回文本。")
+        except Exception as exc:
+            logger.warning("[tool] 工具 %s 执行失败：%s", tool.name, type(exc).__name__)
+            result = f"错误：工具 {tool.name} 执行失败（{type(exc).__name__}）。"
+            error = RuntimeErrorInfo("tool_error", result)
+        yield result
+        await self._events.emit(
+            ToolFinished(
+                execution_id,
+                call_id,
+                TurnStatus.FAILED if error else TurnStatus.COMPLETED,
+                (PlainOutput(result),),
+                error,
+            )
+        )
+
+    async def _recorded_responses(
+        self, messages: list[Message], tools: list[FunctionTool]
+    ) -> AsyncGenerator[LLMResponse, None]:
+        """为一次模型调用发布配对的开始和结束事件。
+
+        Args:
+            messages: 本次发送的完整协议消息。
+            tools: 当前步骤允许模型使用的工具。
+
+        Yields:
+            模型服务返回的完整响应。
+        """
+        if self.run_context.context is not None:
+            self.run_context.context.event.record_stage(
+                "ToolLoopAgentRunner._recorded_responses"
+            )
+        request_id = uuid4().hex
+        await self._events.emit(RequestStarted(request_id, self.model))
+        started = monotonic()
+        try:
+            response = await self.provider.text_chat(messages, tools=tools)
+        except Exception as exc:
+            await self._events.emit(
+                RequestFinished(
+                    request_id,
+                    TurnStatus.FAILED,
+                    (monotonic() - started) * 1000,
+                    RuntimeErrorInfo("provider_error", str(exc)),
+                )
+            )
+            raise
+        await self._events.emit(
+            RequestFinished(
+                request_id,
+                TurnStatus.COMPLETED,
+                (monotonic() - started) * 1000,
+            )
+        )
+        yield response

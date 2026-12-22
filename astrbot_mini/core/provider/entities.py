@@ -16,14 +16,18 @@ class ProviderRequest:
     Attributes:
         prompt: 提交给 Agent 的用户消息。
         system_prompt: 仅用于本次请求的附加系统指令。
-            例如：如果有个插件收到了 /study 想学习http  那么会用prompt角色在上下文中加一句 {"prompt": "你需要用给初学者解释的口吻"}
-        contexts: 显式指定的上下文；为 None 时加载当前会话历史。 这个字段使得插件可以修改上下文，对后续也有效。
+            例如 /study 插件可以提供「用给初学者解释的口吻」作为 system_prompt。
+        contexts: 显式指定的上下文。None 表示加载当前会话历史，空列表表示从空历史开始。
+        image_urls: 本次用户消息的图片地址，支持内联 Data URL。
+        extra_user_content_parts: Content blocks appended by request hooks after the prompt.
     """
 
     prompt: str  # 用户这次的问题
     # 【第三次调整】原有 ProviderRequest 增加请求专属系统指令和可显式覆盖的上下文。
     system_prompt: str = ""
     contexts: list[dict[str, Any]] | None = None
+    image_urls: list[str] = field(default_factory=list, repr=False)
+    extra_user_content_parts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -47,7 +51,7 @@ class LLMResponse:
     """保存 Agent 继续循环或结束回答需要的统一响应数据。
 
     Attributes:
-        completion_text: 本轮模型回复的正文；模型请求调用工具时可能为空。
+        completion_text: 【第四次调整】本步回复正文。带工具调用时可同时有中间正文，也可为空。
         tool_calls: 本轮所有工具请求，空列表表示没有待执行工具。
         reasoning_content: 续传所需的协议字段，不用于终端展示；None 表示省略字段，空串表示保留空字段。
     """

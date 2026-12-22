@@ -1,11 +1,11 @@
-"""Check observable behavior through the same CLI used by learners."""
+"""Check observable terminal behavior with a deterministic test provider."""
 
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-ENTRY_POINT = Path(__file__).resolve().parents[1] / "main.py"
+EXAMPLE_ROOT = Path(__file__).resolve().parents[1]
 
 
 class MessageFlowTests(unittest.TestCase):
@@ -25,16 +25,17 @@ class MessageFlowTests(unittest.TestCase):
                 sys.executable,
                 "-X",
                 "utf8",
-                str(ENTRY_POINT),
-                "--provider",
-                "mock",
-                "--platform",
-                "terminal",
+                "-c",
+                "import asyncio, logging, sys; "
+                "from astrbot_mini.core.initial_loader import InitialLoader; "
+                "logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(message)s', stream=sys.stdout); "
+                "asyncio.run(InitialLoader().start(provider_name='mock'))",
             ],
             input="\n".join(messages) + "\n",
             text=True,
             encoding="utf-8",
             capture_output=True,
+            cwd=EXAMPLE_ROOT,
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -43,18 +44,19 @@ class MessageFlowTests(unittest.TestCase):
         return result.stdout
 
     def test_commands_do_not_call_the_agent(self) -> None:
-        """Reply through plugins and handle unknown commands without AI."""
-        output = self.run_chat(["/sid", "/missing", "/quit"])
+        """已回复的命令跳过默认请求，未命中的输入仍按普通消息处理。"""
+        output = self.run_chat(["/sid", "/quit"])
         self.assertIn("UMO: terminal:FriendMessage:local", output)
-        self.assertIn("未知命令", output)
         self.assertNotIn("[agent]", output)
+        unknown = self.run_chat(["/missing", "/quit"])
+        self.assertIn("你说的是「/missing」", unknown)
 
     def test_history_is_available_until_reset(self) -> None:
         """Carry a previous user message forward and clear it on request."""
         output = self.run_chat(["first", "second", "/reset", "third", "/quit"])
         self.assertIn("你上一条说的是「first」", output)
-        self.assertIn("[conversation] Loaded 2 history messages.", output)
-        self.assertEqual(output.count("[conversation] Loaded 0 history messages."), 2)
+        self.assertIn("[conversation] 已加载 2 条历史消息。", output)
+        self.assertEqual(output.count("[conversation] 已加载 0 条历史消息。"), 2)
         after_reset = output.split("当前会话历史已清空。", 1)[1]
         self.assertNotIn("你上一条说的是", after_reset)
 
@@ -64,12 +66,12 @@ class MessageFlowTests(unittest.TestCase):
         output = self.run_chat([*messages, "/quit"])
         for message in messages:
             self.assertIn(f"你说的是「{message}」", output)
-        self.assertNotIn("[tool] Requested", output)
+        self.assertNotIn("[tool] 模型请求调用工具", output)
 
     def test_empty_input_stops_before_processing(self) -> None:
         """Prevent blank messages from reaching plugins, AI, or reply stages."""
         output = self.run_chat(["   ", "/quit"])
-        self.assertIn("Event stopped; skipping remaining stages.", output)
+        self.assertIn("事件已停止，跳过剩余阶段。", output)
         self.assertNotIn("[pipeline] ProcessStage", output)
         self.assertNotIn("bot>", output)
 

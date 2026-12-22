@@ -20,16 +20,17 @@ class HelloWorldCommandTests(unittest.TestCase):
                 sys.executable,
                 "-X",
                 "utf8",
-                str(EXAMPLE_ROOT / "main.py"),
-                "--provider",
-                "mock",
-                "--platform",
-                "terminal",
+                "-c",
+                "import asyncio, logging, sys; "
+                "from astrbot_mini.core.initial_loader import InitialLoader; "
+                "logging.basicConfig(level=logging.INFO, stream=sys.stdout); "
+                "asyncio.run(InitialLoader().start(provider_name='mock'))",
             ],
             input="/help\n/helloworld extra text\n/quit\n",
             text=True,
             encoding="utf-8",
             capture_output=True,
+            cwd=EXAMPLE_ROOT,
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -127,7 +128,7 @@ class PluginReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         await scheduler.initialize()
         await scheduler.execute(event)
         self.assertEqual(replies, ["[MiniAstrBot] first", "[MiniAstrBot] second"])
-        agent.run.assert_not_awaited()
+        agent.text_chat.assert_not_awaited()
 
     async def test_handler_is_closed_when_delivery_fails(self) -> None:
         """Release generator resources when a later pipeline stage raises."""

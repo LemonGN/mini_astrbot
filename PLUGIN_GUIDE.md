@@ -25,11 +25,11 @@ rg -n "第三次调整" astrbot_mini data/plugins tests main.py requirements.txt
 
 ## 1. 先运行三个例子
 
-在父仓库根目录执行（Windows PowerShell）：
+在父仓库根目录执行（Windows PowerShell）。先按 [README](README.md#1-安装-sdk-并配置-deepseek) 设置 DeepSeek 密钥。
 
 ```powershell
 & .\mini_astrbot\.venv\Scripts\python.exe -m pip install -r mini_astrbot/requirements.txt
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal --provider mock
+& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal
 ```
 
 没有虚拟环境时，先执行 `python -m venv mini_astrbot/.venv`。macOS / Linux 使用 `mini_astrbot/.venv/bin/python`。
@@ -52,7 +52,7 @@ rg -n "第三次调整" astrbot_mini data/plugins tests main.py requirements.txt
 | `/add 12 30` | 保留原有模型计算、工具往返及本地校验示例 |
 | `/quit` | 退出并逆序销毁插件 |
 
-在 Mock 模式下，`/tool_demo` 会展示交给模型的提示词。用 DeepSeek 观察工具往返，Agent 根据模型返回的 `tool_calls` 执行工具。
+用 `/tool_demo` 观察工具往返，Agent 根据 DeepSeek 返回的 `tool_calls` 执行工具。
 
 管理员配置由运行环境提供，不由收到的消息决定。终端发送者固定为 `learner`，在启动前设置：
 
@@ -64,7 +64,9 @@ $env:MINI_ADMINS = "learner"
 
 ### 在网页中体验同一组机制
 
-将启动参数改为 `--platform web --provider mock`，打开 `http://127.0.0.1:6190`。网页已从“多会话并发实验室”扩展为“插件学习工作台”，原来的并发对照实验仍保留。
+将启动参数改为 `--platform web`，打开 `http://127.0.0.1:6190`。网页包含插件学习工作台和多会话并发实验。
+
+- `/image` 用 `yield event.chain_result(...)` 返回图文消息链，网页适配器会显示其中的 `Image` 段。 [发图插件](data/plugins/image_reply/main.py)
 
 - “插件实验”提供参数与指令组、过滤与顺序、模型钩子、插件工具四张卡片；先选择目标会话，再填入或直接运行命令。
 - “已加载插件”根据本次启动的实际注册信息列出命令用法、参数、别名、过滤器、优先级、监听器、钩子和工具。你新增的插件也会出现在目录中。
@@ -129,7 +131,7 @@ PluginManager.reload()
   → 所有组件初始化完成后 on_astrbot_loaded()
 
 收到消息
-  → EventBus 按会话获取锁
+  → EventBus 为这条消息创建独立的流水线任务
   → WakingCheckStage 匹配过滤器、解析参数
   → event.extras["activated_handlers"]
   → event.extras["handlers_parsed_params"][handler_full_name]
@@ -234,11 +236,11 @@ event.stop_event()
 当前仍简化的内容：
 
 - 输入消息链仍是文本列表；结果支持 `plain_result()`、`make_result().message()`、`get_plain_text()`，没有多媒体组件、转发或引用消息。
-- 终端和网页都模拟私聊。群消息过滤可通过测试构造 `MessageType.GROUP_MESSAGE` 学习，没有接入真实群平台身份体系；仅提供 MEMBER 和 ADMIN 两种权限。
+- 终端模拟私聊。网页支持私聊和[模拟群聊](README.md#模拟群聊)，可切换两个成员，勾选「@机器人」生成 `At` 消息段。群成员使用同一个 UMO，权限仍由服务端按发送者 ID 判断。内置插件的群消息监听器和三个 Hook 见[群聊数据流](EVENT_FLOW.md#群聊数据流)。
 - 过滤器保存在单个模块中，没有复制原版所有子模块；自定义过滤器暂不提供类级 AND/OR 表达式、指令组的 `.custom_filter()` 级联简写。
-- 只实现上表中的常用钩子，没有流式响应、等待器、多 Provider、MCP、ToolSet、完整 Context 服务或数据库。工具参数从注解生成简单 schema，没有完整 docstring 类型推导。
+- 只实现上表中的常用钩子，没有流式响应、等待器、多 Provider、MCP、ToolSet、完整 Context 服务或通用数据库接口。工具参数从注解生成简单 schema，没有完整 docstring 类型推导。
 - `PluginManager.reload()` 重建实例并配对销毁资源，不是源码热重载，也不是运行期间的插件管理接口。改源码后重启；加载失败会清理部分资源并中止启动。
-- 不认识的斜杠命令继续返回 Mini 的帮助提示；普通聊天与会话锁保留教学版原有行为。
+- 已唤醒的消息即使以 `/` 开头，也可能进入默认聊天。插件可以发送回复、停止事件或调用 `event.should_call_llm(True)` 跳过默认请求。会话锁仅覆盖 Agent 回合。
 
 完整离线验证：
 

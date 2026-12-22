@@ -44,7 +44,8 @@ class StarHandlerMetadata:
     # 从实例上取出的绑定方法内部持有 __self__，因此元数据间接引用具体插件；无需再传 self。
     handler: Callable[
         ...,
-        Awaitable[None] | AsyncGenerator[MessageEventResult | ProviderRequest, None],
+        Awaitable[MessageEventResult | ProviderRequest | None]
+        | AsyncGenerator[MessageEventResult | ProviderRequest | None, None],
     ]
     # 列表保存规则对象；唤醒阶段按 all 语义检查，元数据本身没有 filter 或执行方法。
     event_filters: list[HandlerFilter] = field(default_factory=list)

@@ -14,6 +14,7 @@ const learningStatus = document.querySelector("#learning-status");
 let submittingScenario = false;
 let cursor = 0;
 let sequence = 0;
+let groupCount = 0;
 let connected = false;
 
 function element(tag, className, text) {
@@ -21,6 +22,14 @@ function element(tag, className, text) {
   node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function messageImage(url, description) {
+  const image = element("img", "message-image");
+  image.alt = description;
+  image.referrerPolicy = "no-referrer";
+  image.src = url;
+  return image;
 }
 
 function refreshStats() {
@@ -64,26 +73,42 @@ function addLog(item, update) {
   container.scrollTop = container.scrollHeight;
 }
 
-async function sendMessage(sessionId, text) {
-  if (!connected || !text.trim()) return false;
+async function sendMessage(sessionId, text, image) {
+  if (!connected || (!text.trim() && !image)) return false;
   const session = sessions.get(sessionId);
   session.messages.querySelector(".session-empty")?.remove();
   const group = element("div", "request-group");
-  group.append(element("div", "user-message", text));
+  const member = session.member?.value;
+  const mention = session.mention?.checked;
+  const label = member ? `${catalog.group_members[member]} · ${mention ? "@机器人 " : ""}` : "";
+  const bubble = element("div", "user-message", label + text);
+  if (image) bubble.append(messageImage(URL.createObjectURL(image), image.name));
+  group.append(bubble);
   const badge = element("span", "request-status", "正在提交…");
   group.append(badge);
   session.messages.append(group);
   session.messages.scrollTop = session.messages.scrollHeight;
   const requestId = `${clientId}-${++sequence}`;
-  const item = { sessionId, text, group, badge, finished: false };
+  const item = { sessionId, text: [label + text, image && `[图片] ${image.name}`].filter(Boolean).join(" "), group, badge, finished: false };
   requests.set(requestId, item);
   refreshStats();
   try {
-    const response = await fetch("/api/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: clientId, request_id: requestId, session_id: sessionId, text }),
-    });
+    const fields = { client_id: clientId, request_id: requestId, session_id: sessionId, text };
+    if (member) {
+      fields.group_member = member;
+      fields.mention_bot = mention ? "1" : "0";
+    }
+    const request = { method: "POST" };
+    if (image) {
+      const form = new FormData();
+      for (const [key, value] of Object.entries(fields)) form.append(key, value);
+      form.append("image", image);
+      request.body = form;
+    } else {
+      request.headers = { "Content-Type": "application/json" };
+      request.body = JSON.stringify(fields);
+    }
+    const response = await fetch("/api/messages", request);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "消息提交失败");
     return true;
@@ -97,23 +122,47 @@ async function sendMessage(sessionId, text) {
   }
 }
 
-function addSession(id) {
+function addSession(id, isGroup = false) {
   const card = element("article", "session");
   const header = element("header", "session-header");
   const title = element("div", "session-title");
-  title.append(element("h3", "", `会话 ${id}`), element("small", "", `web:FriendMessage:${id}`));
+  const name = `${isGroup ? "群聊" : "会话"} ${id}`;
+  const umo = `web:${isGroup ? "GroupMessage" : "FriendMessage"}:${id}`;
+  title.append(element("h3", "", name), element("small", "", umo));
   const state = element("span", "session-state", "空闲");
   header.append(element("span", "session-avatar", id), title, state);
   const messages = element("div", "messages");
   messages.setAttribute("role", "log");
   messages.setAttribute("aria-label", `会话 ${id} 的消息`);
   const empty = element("div", "session-empty");
-  empty.append(element("span", "", "↗"), element("p", "", "从上方选择插件实验，或试试下方快捷命令。\n也可以输入普通消息，与当前模型聊天。"));
+  const hint = isGroup
+    ? "切换成员模拟群聊。勾选 @机器人 再发送，才会触发默认模型回复。\n斜杠命令可直接发送。"
+    : "从上方选择插件实验，或试试下方快捷命令。\n也可以输入普通消息，与当前模型聊天。";
+  empty.append(element("span", "", "↗"), element("p", "", hint));
   messages.append(empty);
   const form = element("form", "composer");
+  let member, mention;
+  if (isGroup) {
+    const controls = element("div", "group-controls");
+    const speaker = element("label", "session-picker", "发言人");
+    member = element("select", "");
+    for (const [key, nickname] of Object.entries(catalog.group_members)) {
+      member.add(new Option(nickname, key));
+    }
+    speaker.append(member);
+    const wake = element("label", "session-picker");
+    mention = element("input", "");
+    mention.type = "checkbox";
+    wake.append(mention, "@机器人");
+    const settings = element("small", "", `群聊上下文${catalog.group_context ? "已开启" : "已关闭"} · 消息存档${catalog.group_history ? "已开启" : "已关闭"}`);
+    settings.title = "在 data/cmd_config.json 的 provider_ltm_settings 中设置，重启后生效";
+    controls.append(speaker, wake, settings);
+    form.append(controls);
+  }
   const shortcuts = element("div", "shortcuts");
   // 【第三次调整】快捷入口加入已加载示例插件的命令，与实验卡片共用数据。
-  for (const command of ["/helloworld", ...lessons.filter((lesson) => catalog.plugins.some((plugin) => plugin.name === lesson.plugin)).map((lesson) => lesson.commands[0]), "/sid", "/reset", "/help"]) {
+  const imageCommand = catalog.plugins.some((plugin) => plugin.name === "image_reply") ? ["/image"] : [];
+  for (const command of ["/helloworld", ...imageCommand, ...lessons.filter((lesson) => catalog.plugins.some((plugin) => plugin.name === lesson.plugin)).map((lesson) => lesson.commands[0]), "/sid", "/reset", "/help"]) {
     const shortcut = element("button", "shortcut", command);
     shortcut.type = "button";
     shortcut.addEventListener("click", () => sendMessage(id, command));
@@ -133,20 +182,59 @@ function addSession(id) {
   });
   const send = element("button", "button primary send", "发送 ↑");
   send.type = "submit";
+  const fileInput = element("input", "");
+  fileInput.type = "file";
+  fileInput.accept = "image/png,image/jpeg,image/gif,image/webp";
+  fileInput.hidden = true;
+  const attach = element("button", "button secondary attach", "选图");
+  attach.type = "button";
+  attach.setAttribute("aria-label", "选择图片附件");
+  attach.addEventListener("click", () => fileInput.click());
+  const attachment = element("div", "attachment");
+  const attachmentName = element("span", "");
+  const remove = element("button", "button quiet", "移除");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    fileInput.value = "";
+    attachment.hidden = true;
+    attach.focus();
+  });
+  const attachmentError = element("p", "attachment-error");
+  attachmentError.setAttribute("role", "status");
+  attachment.hidden = true;
+  attachment.append(attachmentName, remove);
+  fileInput.addEventListener("change", () => {
+    const image = fileInput.files[0];
+    attachmentError.textContent = "";
+    if (image && image.size > catalog.max_image_bytes) {
+      attachmentError.textContent = `单张图片不能超过 ${catalog.max_image_bytes / 1024 ** 2} MiB。`;
+      fileInput.value = "";
+    }
+    attachment.hidden = !fileInput.files.length;
+    attachmentName.textContent = fileInput.files[0]?.name ?? "";
+  });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!connected || !input.value.trim()) return;
-    sendMessage(id, input.value);
+    const image = fileInput.files[0];
+    if (!connected || (!input.value.trim() && !image)) return;
+    if (image && input.value.trimStart().startsWith("/")) {
+      attachmentError.textContent = "图片可以配普通消息发送。请单独提交斜杠命令。";
+      return;
+    }
+    sendMessage(id, input.value, image);
     input.value = "";
+    fileInput.value = "";
+    attachment.hidden = true;
+    attachmentError.textContent = "";
     input.focus();
   });
-  inputRow.append(input, send);
-  form.append(shortcuts, inputRow);
+  inputRow.append(input, fileInput, attach, send);
+  form.append(shortcuts, attachment, attachmentError, inputRow);
   card.append(header, messages, form);
   document.querySelector("#sessions").append(card);
-  sessions.set(id, { id, card, messages, state, input });
+  sessions.set(id, { id, card, messages, state, input, member, mention });
   // 【第三次调整】新建会话同步进入实验目标选择框。
-  const option = element("option", "", `会话 ${id}`);
+  const option = element("option", "", name);
   option.value = id;
   learningSession.append(option);
   refreshStats();
@@ -163,7 +251,11 @@ async function poll() {
       if (update.type === "queued") {
         item.badge.textContent = "已入队，等待处理或回复…";
       } else if (update.type === "reply") {
-        item.group.append(element("div", "bot-message", update.text));
+        const bubble = element("div", "bot-message", update.parts ? undefined : update.text);
+        for (const part of update.parts ?? []) {
+          bubble.append(part.type === "image" ? messageImage(part.url, "机器人发送的图片") : `${part.text} `);
+        }
+        item.group.append(bubble);
         item.badge.textContent = "回复中…";
         const session = sessions.get(item.sessionId);
         session.messages.scrollTop = session.messages.scrollHeight;
@@ -193,6 +285,12 @@ async function poll() {
 }
 
 document.querySelector("#add-session").addEventListener("click", () => addSession(`S${sessions.size + 1}`));
+document.querySelector("#add-group").addEventListener("click", () => {
+  const id = `G${++groupCount}`;
+  addSession(id, true);
+  learningSession.value = id;
+  sessions.get(id).input.focus();
+});
 document.querySelector("#clear-timeline").addEventListener("click", () => {
   document.querySelector("#timeline-body").replaceChildren();
   document.querySelector("#empty-timeline").hidden = false;
@@ -227,17 +325,14 @@ document.querySelector("main").addEventListener("click", (event) => {
 
 // 【第三次调整】新增四个学习实验，显示当前模型、预期现象、源码位置和运行入口。
 function renderLearning() {
-  const offline = catalog.provider === "mock";
-  document.querySelector("#model-notice").textContent = offline
-    ? "当前使用 Mock：所有示例离线运行，不请求真实模型。"
-    : `当前模型：${catalog.provider}。模型与工具实验会请求当前配置的模型。`;
+  document.querySelector("#model-notice").textContent = `当前模型：${catalog.model ?? catalog.provider}。模型与工具实验会请求当前配置的模型。`;
   for (const lesson of lessons) {
     const available = catalog.plugins.some((plugin) => plugin.name === lesson.plugin);
     const card = element("article", "lesson");
     card.dataset.lesson = lesson.id;
     const heading = element("div", "lesson-heading");
     heading.append(element("span", "lesson-label", lesson.label));
-    heading.append(element("span", "lesson-mode", lesson.usesModel ? (offline ? "Mock 模型" : "模型请求") : "纯插件"));
+    heading.append(element("span", "lesson-mode", lesson.usesModel ? "模型请求" : "纯插件"));
     card.append(heading, element("h3", "", lesson.title), element("p", "lesson-description", lesson.description));
     const commands = element("div", "lesson-commands");
     for (const command of lesson.commands) commands.append(element("code", "", command));

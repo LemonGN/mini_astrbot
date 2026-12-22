@@ -34,7 +34,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             "rate_limit_count": 3,
             "rate_limit_seconds": 2.5,
             "rate_limit_strategy": "stall",
-            "agent_runner_type": "third-party-demo",
+            "agent_runner_type": "local",
         }
         lifecycle = AsyncMock(spec=AstrBotCoreLifecycle)
         with (

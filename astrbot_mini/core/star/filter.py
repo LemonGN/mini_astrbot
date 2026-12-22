@@ -17,7 +17,9 @@ class HandlerFilter(ABC):
     """定义在插件处理器执行前检查的同步过滤条件。"""
 
     @abstractmethod
-    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+    def filter(
+        self, event: AstrMessageEvent, cfg: AstrBotConfig
+    ) -> bool:  # 进行匹配测试，返回真或假
         """检查消息是否匹配，不执行处理器。
 
         Args:

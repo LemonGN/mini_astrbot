@@ -53,6 +53,7 @@ class AdditionPlugin(Star):
         # 2
         try:
             # 响应钩子会在流水线发送模型答案之前捕获该答案。
+            # 【第四次调整】计算要求作为自然语言提交。由 Provider 的 tool_calls 决定是否执行 calculate。
             yield event.request_llm(
                 prompt=f"请使用 calculate 工具计算 {expression}，最终只输出结果数值。"
             )
@@ -67,7 +68,7 @@ class AdditionPlugin(Star):
             yield event.plain_result("错误：模型请求失败，无法校验计算结果。")
             return
 
-        # Accept a bare number or an equation that ends with the result.
+        # 支持纯数值，也接受末尾为结果的等式。
         answer = response.completion_text.rsplit("=", 1)[-1].strip()
         try:
             actual = (

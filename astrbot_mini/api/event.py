@@ -9,4 +9,5 @@ from ..core.message.message_event_result import MessageChain, MessageEventResult
 from ..core.platform.astr_message_event import AstrMessageEvent
 from ..core.star import filter
 
+# 【第四次调整】通过事件 API 一并公开消息链，供插件构造或读取结构化回复。
 __all__ = ["AstrMessageEvent", "MessageChain", "MessageEventResult", "filter"]

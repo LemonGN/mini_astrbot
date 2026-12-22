@@ -1,4 +1,4 @@
-"""Expose message segments to plugins."""
+"""【第四次调整】为插件提供消息段的公共导入入口。"""
 
 from ..core.message.components import (
     At,

@@ -4,16 +4,20 @@ import asyncio
 import inspect
 import logging
 import re
+from base64 import b64encode
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from threading import Lock, Thread
 from typing import TYPE_CHECKING, Any, get_type_hints
 
 from flask import Flask, Response, jsonify, render_template, request
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.serving import make_server
 
+from ....message.components import At, Image
 from ...astr_message_event import AstrMessageEvent
 from ...astrbot_message import AstrBotMessage
+from ...message_type import MessageType
 from ...platform import Platform
 from .web_event import WebMessageEvent
 
@@ -22,6 +26,9 @@ if TYPE_CHECKING:
     from ....star.star_manager import PluginManager
 
 logger = logging.getLogger(__name__)
+MAX_IMAGE_BYTES = 5 * 1024**2
+MAX_TEXT_REQUEST_BYTES = 32 * 1024
+GROUP_MEMBERS = {"web-lin": "小林", "web-zhou": "小周"}
 
 
 class WebAdapter(Platform):
@@ -59,7 +66,18 @@ class WebAdapter(Platform):
         self.sender_id = "browser-learner"
         self.catalog = {
             "provider": config.provider_name if config else "unknown",
+            "model": config.deepseek_model
+            if config and config.provider_name == "deepseek"
+            else None,
+            "max_image_bytes": MAX_IMAGE_BYTES,
             "sender_id": self.sender_id,
+            "group_members": GROUP_MEMBERS,
+            "group_context": bool(
+                config and config.provider_ltm_settings["group_icl_enable"]
+            ),
+            "group_history": bool(
+                config and config.provider_ltm_settings["group_message_history_enable"]
+            ),
             "is_admin": bool(config and self.sender_id in config.admins_id),
             "plugins": [],
         }
@@ -139,10 +157,24 @@ class WebAdapter(Platform):
         self.app = Flask(
             __name__, static_folder=str(static_path), template_folder=str(static_path)
         )
-        self.app.config["MAX_CONTENT_LENGTH"] = 32768
+        self.app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_BYTES + MAX_TEXT_REQUEST_BYTES
         self.app.add_url_rule("/", view_func=self.index)
         self.app.add_url_rule("/api/messages", view_func=self.receive, methods=["POST"])
         self.app.add_url_rule("/api/updates", view_func=self.updates)
+        # Mount optional plugin pages before Flask starts serving requests.
+        self.plugin_pages = []
+        if plugin_manager is not None:
+            for plugin in plugin_manager.plugins:
+                register_web = getattr(plugin, "register_web", None)
+                if register_web is not None:
+                    path = register_web(
+                        self.app, self.event_queue, plugin_manager.star_handlers
+                    )
+                    metadata = plugin.plugin_metadata
+                    title = metadata.get("display_name") or metadata.get(
+                        "name", type(plugin).__name__
+                    )
+                    self.plugin_pages.append((title, path))
 
     def index(self) -> Response:
         """渲染包含当前插件注册快照的学习页面。
@@ -152,7 +184,9 @@ class WebAdapter(Platform):
         """
         # 【第三次调整】主页安全嵌入 JSON 快照并禁用页面缓存，现有消息 API 协议不变。
         response = self.app.make_response(
-            render_template("index.html", catalog=self.catalog)
+            render_template(
+                "index.html", catalog=self.catalog, plugin_pages=self.plugin_pages
+            )
         )
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -165,8 +199,24 @@ class WebAdapter(Platform):
         """
         origin = request.headers.get("Origin")
         if origin and origin != request.host_url.rstrip("/"):
+            # 读完小请求再拒绝，避免 Windows 在关闭仍有未读数据的连接时丢失 403 回复。
+            if 0 < (request.content_length or 0) <= MAX_TEXT_REQUEST_BYTES:
+                request.get_data(cache=False)
             return jsonify(error="Cross-origin requests are not allowed."), 403
-        payload = request.get_json(silent=True)
+        upload = None
+        try:
+            if request.mimetype == "multipart/form-data":
+                payload = request.form.to_dict()
+                uploads = request.files.getlist("image")
+                if len(uploads) != 1:
+                    return jsonify(error="每条消息可以上传一张图片。"), 400
+                upload = uploads[0]
+            else:
+                if len(request.get_data()) > MAX_TEXT_REQUEST_BYTES:
+                    return jsonify(error="消息请求体过大。"), 413
+                payload = request.get_json(silent=True)
+        except RequestEntityTooLarge:
+            return jsonify(error="图片上传请求超过大小限制。"), 413
         if not isinstance(payload, dict):
             return jsonify(error="Messages must be JSON objects."), 400
         for key, limit in (("client_id", 80), ("request_id", 80), ("session_id", 64)):
@@ -177,17 +227,53 @@ class WebAdapter(Platform):
                 return jsonify(
                     error=f"{key} must be 1-{limit} letters, digits, _ or -."
                 ), 400
+        # The browser may select a demo member, never supply an arbitrary sender ID.
+        member = payload.get("group_member", "")
+        if not isinstance(member, str) or (member and member not in GROUP_MEMBERS):
+            return jsonify(error="Unknown group member."), 400
+        mention = payload.get("mention_bot", "0")
+        if mention not in ("0", "1") or (mention == "1" and not member):
+            return jsonify(error="Invalid group mention."), 400
         text = payload.get("text")
         if not isinstance(text, str) or len(text) > 4000:
             return jsonify(
                 error="text must be a string of at most 4000 characters."
             ), 400
+        image = None
+        if upload is not None:
+            if text.lstrip().startswith("/"):
+                return jsonify(
+                    error="图片可以配普通消息发送。请单独提交斜杠命令。"
+                ), 400
+            # 以文件头判断格式，避免信任文件扩展名，也不使用上传者提供的文件名读写磁盘。
+            contents = upload.stream.read(MAX_IMAGE_BYTES + 1)
+            if len(contents) > MAX_IMAGE_BYTES:
+                return jsonify(error="单张图片不能超过 5 MiB。"), 413
+            if contents.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif contents.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif contents.startswith((b"GIF87a", b"GIF89a")):
+                mime = "image/gif"
+            elif contents.startswith(b"RIFF") and contents[8:12] == b"WEBP":
+                mime = "image/webp"
+            else:
+                return jsonify(error="请选择 PNG、JPEG、GIF 或 WebP 图片。"), 400
+            image = Image(
+                url=f"data:{mime};base64,{b64encode(contents).decode('ascii')}"
+            )
         if self._loop is None or self._closing:
             return jsonify(error="The web adapter is stopping."), 503
         # Flask 只等待消息完成入队，不等待模型或插件执行结束。
         future = asyncio.run_coroutine_threadsafe(
             self.submit(
-                payload["client_id"], payload["request_id"], payload["session_id"], text
+                payload["client_id"],
+                payload["request_id"],
+                payload["session_id"],
+                text,
+                image,
+                group_member=member,
+                mention_bot=mention == "1",
             ),
             self._loop,
         )
@@ -228,15 +314,26 @@ class WebAdapter(Platform):
         return jsonify(updates=snapshot, cursor=next_cursor), 200
 
     async def submit(
-        self, client_id: str, request_id: str, session_id: str, text: str
+        self,
+        client_id: str,
+        request_id: str,
+        session_id: str,
+        text: str,
+        image: Image | None = None,
+        *,
+        group_member: str = "",
+        mention_bot: bool = False,
     ) -> None:
         """在应用事件循环中标准化消息并提交到队列。
 
         Args:
             client_id: 浏览器标识，仅用于确定通知接收方。
             request_id: 用于区分当前这条消息的全局唯一标识。
-            session_id: 会话历史和事件总线锁共同使用的会话标识。
+            session_id: 会话历史和 Agent 回合锁共同使用的会话标识。
             text: 原始消息文本，包含命令参数。
+            image: 已校验并编码的可选图片段。
+            group_member: Simulated group sender, empty for private chat.
+            mention_bot: Insert a structured At segment before the message.
 
         Raises:
             ValueError: 消息请求标识已被提交过。
@@ -250,8 +347,24 @@ class WebAdapter(Platform):
         with self._update_lock:
             stream = self._updates.setdefault(client_id, [])
         # 【第三次调整】事件构造复用 sender_id，使目录显示的身份与实际消息身份一致。
+        if group_member:
+            message = AstrBotMessage(
+                text,
+                group_member,
+                session_id,
+                type=MessageType.GROUP_MESSAGE,
+                group_id=session_id,
+                self_id="mini-bot",
+                sender_name=GROUP_MEMBERS[group_member],
+            )
+            if mention_bot:
+                message.message.insert(0, At(message.self_id, name="机器人"))
+        else:
+            message = AstrBotMessage(text, self.sender_id, session_id)
+        if image is not None:
+            message.message.append(image)
         event = WebMessageEvent(
-            AstrBotMessage(text, self.sender_id, session_id),
+            message,
             request_id=request_id,
             updates=stream,
             update_lock=self._update_lock,
@@ -272,19 +385,12 @@ class WebAdapter(Platform):
         await event.completed.wait()
         event.publish("completed")
 
-    async def run(self, demo: bool = False) -> None:
+    async def run(self) -> None:
         """通过受管理的线程运行 Flask，直到应用任务被取消。
 
-        Args:
-            demo: 网页模式不支持此参数，请使用页面中的实验按钮。
-
         Raises:
-            RuntimeError: 请求了终端演示模式，或 HTTP 服务无法启动。
+            RuntimeError: HTTP 服务无法启动。
         """
-        if demo:
-            raise RuntimeError(
-                "Use the browser experiment instead of --demo in web mode."
-            )
         self._loop = asyncio.get_running_loop()
         logging.getLogger("werkzeug").setLevel(logging.WARNING)
         try:

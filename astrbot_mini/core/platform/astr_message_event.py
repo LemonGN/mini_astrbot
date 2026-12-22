@@ -14,6 +14,7 @@ from typing import Any
 from ..message.components import BaseMessageComponent
 from ..message.message_event_result import MessageEventResult
 from ..provider.entities import ProviderRequest
+from ..utils.trace import TraceSpan
 from .astrbot_message import AstrBotMessage
 from .message_type import MessageType
 
@@ -37,10 +38,11 @@ class AstrMessageEvent:
             # extras[handlers_parsed_params] 存放一个字典 <handler名字, 参数>
         role: admin / member
         stage_trace: 【第四次调整】实际进入的阶段名称，按执行顺序保留重复项。
+        is_at_or_wake_command: 本次输入是否唤醒了默认 Agent。
     """
 
     # 持有输入消息对象的引用，不是继承 AstrBotMessage；后续阶段共享的正是这个对象。
-    message_obj: AstrBotMessage  # msg + sender_id + session_id + type + group_id
+    message_obj: AstrBotMessage  # 正文、发送者、会话、消息类型和群号
     platform_id: str = "terminal"
     result: MessageEventResult | None = None
     stopped: bool = False
@@ -53,6 +55,19 @@ class AstrMessageEvent:
     role: str = "member"
     # 【第四次调整】每条消息持有自己的阶段轨迹。
     stage_trace: list[str] = field(default_factory=list, init=False, repr=False)
+    is_at_or_wake_command: bool = field(default=False, init=False)
+
+    trace: TraceSpan = field(default_factory=TraceSpan, init=False, repr=False)
+    _has_send_oper: bool = field(default=False, init=False)
+    call_llm: bool = field(default=False, init=False)
+
+    def should_call_llm(self, call_llm: bool) -> None:
+        """与原版同名接口一致，传入 True 可禁止默认模型请求。
+
+        Args:
+            call_llm: 是否跳过默认请求。插件显式提交的请求仍可执行。
+        """
+        self.call_llm = call_llm
 
     def record_stage(self, name: str) -> None:
         """在阶段入口记录一次执行。
@@ -61,6 +76,7 @@ class AstrMessageEvent:
             name: 实际进入的阶段类名。
         """
         # 轨迹属于单个事件，跨会话并发或同一事件多次进入同一阶段时都能准确记录。
+        self.trace.record("stage_start", name=name)
         self.stage_trace.append(name)
         pipeline_logger.info("record stage : [pipeline] %s", name)
 
@@ -101,14 +117,14 @@ class AstrMessageEvent:
     @property
     def unified_msg_origin(self) -> str:  # UMO 统一信息来源标记
         """组合平台、消息类型与会话标识，供历史隔离和任务互斥共同使用。
-        同UMO消息串行处理， 不同UMO消息并行处理
+        同一 UMO 的 Agent 回合串行处理，消息流水线本身可以并发执行。
 
         Returns:
             例如 terminal:FriendMessage:local 的统一来源键。
         """
         # UMO 同时作为历史键和会话锁键，包含平台、消息类别与会话；默认适配器仍模拟私聊。
         return (
-            f"{self.platform_id}:{self.message_obj.type.value}:"   # 平台id+ 消息类型（用户、群组、其他）+会话id
+            f"{self.platform_id}:{self.message_obj.type.value}:"  # 平台id+ 消息类型（用户、群组、其他）+会话id
             f"{self.message_obj.session_id}"
         )
 
@@ -121,13 +137,28 @@ class AstrMessageEvent:
         """
         return self.message_str
 
+    @property
+    def session_id(self) -> str:
+        """当前平台内的会话标识。"""
+        return self.message_obj.session_id
+
+    def get_session_id(self) -> str:
+        """返回当前会话的标识。"""
+        return self.session_id
+
+    def get_message_outline(self) -> str:
+        """用消息段类型表示没有正文的消息。"""
+        return self.message_str or " ".join(
+            f"[{part.type.value}]" for part in self.get_messages()
+        )
+
     def get_sender_id(self) -> str:
         """读取平台适配器提供的用户标识。
 
         Returns:
             发送者标识，与会话标识相互独立。
         """
-        return self.message_obj.sender_id
+        return self.message_obj.sender.user_id
 
     def get_group_id(self) -> str:
         """读取当前群聊标识。
@@ -152,6 +183,22 @@ class AstrMessageEvent:
             Mini 的终端或网页适配器标识。
         """
         return self.platform_id
+
+    def get_platform_id(self) -> str:
+        """Identify the platform instance that owns the message.
+
+        Returns:
+            Platform ID used to scope persisted history.
+        """
+        return self.platform_id
+
+    def get_self_id(self) -> str:
+        """Identify the bot on the current platform.
+
+        Returns:
+            Bot ID or an empty string if the adapter supplies none.
+        """
+        return self.message_obj.self_id
 
     def is_private_chat(self) -> bool:
         """判断当前事件是否为私聊消息。
@@ -179,29 +226,29 @@ class AstrMessageEvent:
         return self.result
 
     def get_sender_name(self) -> str:
-        """获取终端示例的显示名称。
+        """读取发送者的显示名。
 
         Returns:
-            发送者 ID；终端没有单独的用户资料和昵称查询。
+            优先使用平台昵称，未提供昵称时使用用户标识。
         """
-        return self.message_obj.sender_id
+        return self.message_obj.sender.nickname or self.get_sender_id()
 
     def get_messages(self) -> list[BaseMessageComponent]:
-        """Return the incoming message as ordered segments.
+        """【第四次调整】按收到的顺序读取入站消息段。
 
         Returns:
-            The underlying list of segments on the incoming message.
+            AstrBotMessage 持有的原列表，调用方修改列表会反映到当前消息上。
         """
         return self.message_obj.message
 
     def chain_result(self, chain: list[BaseMessageComponent]) -> MessageEventResult:
-        """Build a reply from a list of segments.
+        """【第四次调整】根据消息段构造待发送回复。
 
         Args:
-            chain: Segments to include in the reply, in display order.
+            chain: 按展示顺序排列的回复段，例如先 At 发送者，再追加 Plain 正文。
 
         Returns:
-            A new result that the pipeline can decorate and send.
+            独立的结果对象，交给插件返回或通过 set_result 交给流水线。
         """
         return MessageEventResult(chain=chain)
 

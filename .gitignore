@@ -2,6 +2,8 @@
 __pycache__/
 .ruff_cache/
 data/config/
+data/plugin_data/
+data/platform_message_history.sqlite3*
 
 # Keep local environment credentials out of Git.
 .env

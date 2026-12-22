@@ -1,6 +1,7 @@
 """模型通信抽象接口：让 Agent 不依赖 Mock 或 DeepSeek 的具体实现。
 
 【第二阶段调整】text_chat 的 tools 从工具名列表改为 FunctionTool 定义列表。
+【第四次调整】接收 Message 对象，同时兼容原先的模型协议字典。
 接口只负责“请求一次模型”；执行工具、推进循环和保存会话由其他层负责。
 """
 
@@ -22,8 +23,7 @@ class Provider(ABC):
         """请求下一次模型响应，传入完整协议消息与可用工具定义。
 
         Args:
-            messages: Conversation history, the current user message, and completed
-                tool exchanges, provided as Message objects or API dictionaries.
+            messages: 对话历史、本轮用户消息和工具往返记录，可传入 Message 对象列表或协议字典列表。
             tools: 【第二阶段调整】FunctionTool 定义列表，只使用 schema，不执行 handler。
 
         Returns:

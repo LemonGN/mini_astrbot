@@ -1,1 +1,1 @@
-"""Route accepted messages to a command handler or the agent."""
+"""将通过检查的消息分派给插件处理器或 Agent。"""

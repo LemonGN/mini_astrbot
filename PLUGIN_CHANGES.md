@@ -1,6 +1,6 @@
 # Mini AstrBot 插件机制改动总结
 
-本文记录本次插件机制改进，以及随后进行的中文注释调整。逐步运行和学习说明见 [插件开发学习指南](PLUGIN_GUIDE.md)。
+本文记录第三次调整时的插件机制。第四次调整已将锁移入 Agent 会话，移除了未知斜杠命令的固定提示。当前流程见 [插件开发学习指南](PLUGIN_GUIDE.md)。
 
 ## 1. 改动目标与范围
 
@@ -90,7 +90,7 @@
 
 原有 [Hello World](data/plugins/helloworld/main.py) 和 [加法校验插件](data/plugins/add/main.py) 继续保留。
 
-`/tool_demo` 向模型提交对 `greet_user` 的调用请求。使用 DeepSeek 可观察模型发出的工具调用，Mock 会复述提示词。
+`/tool_demo` 向 DeepSeek 提交对 `greet_user` 的调用请求，可观察模型返回的工具调用。
 
 ## 4. 中文注释调整
 
@@ -106,10 +106,10 @@
 
 ```powershell
 & .\mini_astrbot\.venv\Scripts\python.exe -m pip install -r mini_astrbot/requirements.txt
-& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal --provider mock
+& .\mini_astrbot\.venv\Scripts\python.exe -X utf8 mini_astrbot/main.py --platform terminal
 ```
 
-网页模式使用 `--platform web --provider mock`，默认访问 `http://127.0.0.1:6190`。macOS / Linux 将解释器路径替换为 `mini_astrbot/.venv/bin/python`。
+启动前按 [README](README.md#1-安装-sdk-并配置-deepseek) 设置 DeepSeek 密钥。网页模式使用 `--platform web`，默认访问 `http://127.0.0.1:6190`。macOS / Linux 将解释器路径替换为 `mini_astrbot/.venv/bin/python`。
 
 若要学习管理员配置命令，在启动前设置 `$env:MINI_ADMINS = "learner"`，再输入 `/lab settings greeting 欢迎`。保存位置为 `data/config/commands_lab_config.json`，重启后仍会读取。
 
@@ -147,7 +147,7 @@
 
 - 四个学习实验：类型化参数与指令组、组合过滤与执行顺序、模型请求与钩子、模型调用插件工具。可选择目标会话，先填入命令修改参数，或直接运行示例。
 - 实际插件目录：展示本次启动注册的命令及参数、完整别名、过滤器、优先级、消息监听器、钩子、插件工具和配置支持状态。新增插件后重启并刷新页面即可看到声明。
-- 当前运行信息：显示 Mock 或真实模型来源，以及浏览器模拟发送者 `browser-learner` 和服务端配置决定的管理员状态。
+- 当前运行信息显示模型名称、浏览器发送者 `browser-learner` 和服务端配置决定的管理员状态。
 - 正确的停止状态：将原来仅适合空消息的“已忽略空消息”改为“已停止传播”，避免误读先回复后停止、参数错误和权限拒绝。
 - 桌面、平板和手机布局，以及中英文说明和实际浏览器截图。
 

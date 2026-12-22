@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from astrbot_mini.api.event import AstrMessageEvent
 from astrbot_mini.api.provider import LLMResponse
 from astrbot_mini.api.star import Context
-from astrbot_mini.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot_mini.core.agent.tool import FunctionTool, current_event
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.conversation_mgr import ConversationManager
@@ -34,6 +33,7 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
         replies = []
         progress = []
         final_responses = []
+        tool_entered = asyncio.Event()
         delivery_bindings = []
         delivery_tasks = []
         agent_tasks = []
@@ -52,6 +52,9 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
                 delivery_tasks.append(asyncio.current_task())
                 delivery_bindings.append(current_event.get())
                 replies.append(result.text)
+                if result.text == "[MiniAstrBot] checking":
+                    # 模拟耗时的平台发送。工具应当能在 send 返回之前启动。
+                    await asyncio.wait_for(tool_entered.wait(), timeout=2)
 
         async def mixed(event):
             """Request a model turn between two plain replies.
@@ -73,7 +76,7 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
                 progress.append("closed")
 
         async def measure(event):
-            """Verify the intermediate reply was sent before the tool ran.
+            """验证 T1 等待平台时，工具仍可在 T3 运行。
 
             Args:
                 event: Event that triggered the tool.
@@ -87,6 +90,7 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
                 replies, ["[MiniAstrBot] before", "[MiniAstrBot] checking"]
             )
             self.assertEqual(conversations.get_history(event.unified_msg_origin), [])
+            tool_entered.set()
             return "measurement"
 
         async def capture_response(event, response):
@@ -96,7 +100,7 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
                 event: Current message event.
                 response: Final structured model answer.
             """
-            self.assertIsNone(current_event.get())
+            self.assertIs(current_event.get(), event)
             step_tasks.append(asyncio.current_task())
             final_responses.append(response.completion_text)
             event.set_extra("captured_answer", response.completion_text)
@@ -111,8 +115,10 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.current_task()
             self.assertIsNot(task, pipeline_task)
             self.assertEqual(task.get_name(), "NativeAgentSession.execute_turn")
-            self.assertIsNone(current_event.get())
+            self.assertIs(current_event.get(), event)
             agent_tasks.append(task)
+            # 请求准备完成后，会话要使用已构建的请求，不能再次依赖这个临时字段。
+            event.extras.pop("provider_request", None)
 
         conversations = ConversationManager()
         manager = PluginManager(Context(conversations))
@@ -140,10 +146,10 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
         tool = FunctionTool(
             "measure", "Measure a value.", {}, measure, takes_event=True
         )
-        runner = ToolLoopAgentRunner(provider, tools=[tool])
+        manager.llm_tools.append(tool)
         scheduler = PipelineScheduler(
             PipelineContext(
-                AstrBotConfig(provider_name="mock"), manager, conversations, runner
+                AstrBotConfig(provider_name="mock"), manager, conversations, provider
             )
         )
         await scheduler.initialize()
@@ -160,7 +166,7 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(progress, [replies[:1], replies[:3], "closed"])
         self.assertEqual(final_responses, ["answer"])
-        self.assertEqual(delivery_bindings, [None] * 4)
+        self.assertEqual(delivery_bindings, [event] * 4)
         self.assertEqual(delivery_tasks, [pipeline_task] * 4)
         self.assertEqual(len(agent_tasks), 1)
         self.assertTrue(agent_tasks[0].done())
@@ -217,10 +223,9 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
             ),
             RuntimeError("Provider unavailable"),
         ]
-        runner = ToolLoopAgentRunner(provider)
         scheduler = PipelineScheduler(
             PipelineContext(
-                AstrBotConfig(provider_name="mock"), manager, conversations, runner
+                AstrBotConfig(provider_name="mock"), manager, conversations, provider
             )
         )
         await scheduler.initialize()
@@ -251,12 +256,10 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
             tool_calls=[ToolCall("measure", {}, id="measure-1")],
         )
         handler = AsyncMock(return_value="measurement")
-        runner = ToolLoopAgentRunner(
-            provider, tools=[FunctionTool("measure", "Measure a value.", {}, handler)]
-        )
+        manager.llm_tools.append(FunctionTool("measure", "Measure a value.", {}, handler))
         scheduler = PipelineScheduler(
             PipelineContext(
-                AstrBotConfig(provider_name="mock"), manager, conversations, runner
+                AstrBotConfig(provider_name="mock"), manager, conversations, provider
             )
         )
         await scheduler.initialize()
@@ -298,10 +301,9 @@ class RequestPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         provider = AsyncMock(spec=Provider)
         provider.text_chat.side_effect = text_chat
-        runner = ToolLoopAgentRunner(provider)
         scheduler = PipelineScheduler(
             PipelineContext(
-                AstrBotConfig(provider_name="mock"), manager, conversations, runner
+                AstrBotConfig(provider_name="mock"), manager, conversations, provider
             )
         )
         await scheduler.initialize()

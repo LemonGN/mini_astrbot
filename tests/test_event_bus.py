@@ -17,8 +17,8 @@ from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
 class EventBusTests(unittest.IsolatedAsyncioTestCase):
     """Exercise observable scheduling boundaries with explicit async handshakes."""
 
-    async def test_sessions_overlap_while_one_session_keeps_fifo_order(self) -> None:
-        """Drain input while preserving each session's whole-message order."""
+    async def test_bus_dispatches_same_session_without_waiting_for_agent(self) -> None:
+        """同一会话的事件可同时进入流水线。"""
         first = AstrMessageEvent(AstrBotMessage("a1", "user", "session-a"))
         second = AstrMessageEvent(AstrBotMessage("a2", "user", "session-a"))
         independent = AstrMessageEvent(AstrBotMessage("b1", "user", "session-b"))
@@ -51,13 +51,13 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(first_started.wait(), timeout=2)
             await asyncio.wait_for(independent_started.wait(), timeout=2)
             await asyncio.wait_for(independent.completed.wait(), timeout=2)
-            self.assertEqual(entered, ["a1", "b1"])
-            self.assertFalse(second.completed.is_set())
+            self.assertEqual(entered, ["a1", "a2", "b1"])
+            self.assertTrue(second.completed.is_set())
             # The sentinel has ended input, but it must not discard pending work.
             self.assertFalse(dispatch.done())
             release_first.set()
             await asyncio.wait_for(dispatch, timeout=2)
-            self.assertEqual(entered, ["a1", "b1", "a2"])
+            self.assertEqual(entered, ["a1", "a2", "b1"])
             self.assertTrue(first.completed.is_set())
             self.assertTrue(second.completed.is_set())
             self.assertFalse(bus._pending_tasks)
@@ -70,7 +70,7 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_completes_event_and_does_not_block_later_message(
         self,
     ) -> None:
-        """Release the session lock and completion count after a pipeline error."""
+        """流水线失败时也要完成队列计数。"""
         failed = AstrMessageEvent(AstrBotMessage("fail", "user", "same-session"))
         later = AstrMessageEvent(AstrBotMessage("later", "user", "same-session"))
         scheduler = AsyncMock(spec=PipelineScheduler)
@@ -93,10 +93,10 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bus._pending_tasks)
         await asyncio.wait_for(queue.join(), timeout=2)
 
-    async def test_bus_cancellation_finishes_active_and_lock_waiting_events(
+    async def test_bus_cancellation_finishes_all_active_events(
         self,
     ) -> None:
-        """Cancel active tasks and same-session waiters before returning shutdown."""
+        """退出时取消所有在途流水线任务。"""
         first = AstrMessageEvent(AstrBotMessage("first", "user", "same-session"))
         waiting = AstrMessageEvent(AstrBotMessage("waiting", "user", "same-session"))
         independent = AstrMessageEvent(AstrBotMessage("other", "user", "other-session"))
@@ -109,7 +109,7 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             """Keep both independent pipelines active until cancellation.
 
             Args:
-                event: Message currently holding its session lock.
+                event: 已进入流水线的消息。
             """
             if event is first:
                 first_started.set()
@@ -134,8 +134,8 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             dispatch.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(dispatch, timeout=2)
-            self.assertCountEqual(finished, ["first", "other"])
-            self.assertEqual(scheduler.execute.await_count, 2)
+            self.assertCountEqual(finished, ["first", "waiting", "other"])
+            self.assertEqual(scheduler.execute.await_count, 3)
             for event in (first, waiting, independent):
                 self.assertTrue(event.completed.is_set())
                 self.assertIn("cancel", event.error.lower())

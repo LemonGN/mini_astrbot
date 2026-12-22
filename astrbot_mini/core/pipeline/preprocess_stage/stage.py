@@ -1,4 +1,4 @@
-"""为后续插件和 Agent 准备跨平台一致的文本。"""
+"""【第四次调整】新增文件。为后续插件和 Agent 准备跨平台一致的文本。"""
 
 from ...platform.astr_message_event import AstrMessageEvent
 from ..stage import Stage, register_stage

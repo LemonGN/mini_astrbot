@@ -59,13 +59,9 @@ class PlatformManager:
         else:
             raise RuntimeError("Unknown platform; choose terminal or web.")
 
-    async def run(self, demo: bool = False) -> None:
-        """运行适配器，并确保退出时发出输入结束标记。
-
-        Args:
-            demo: 重放终端示例，而不是读取键盘输入。
-        """
+    async def run(self) -> None:
+        """运行适配器，并确保退出时发出输入结束标记。"""
         try:
-            await self.adapter.run(demo=demo)
+            await self.adapter.run()
         finally:
             self.event_queue.put_nowait(None)

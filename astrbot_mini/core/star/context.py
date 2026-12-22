@@ -6,7 +6,10 @@ Context 与 PipelineContext 没有继承关系，它只暴露插件需要的服�
 
 from dataclasses import dataclass, field
 
+from ..config import DEFAULT_LTM_SETTINGS
 from ..conversation_mgr import ConversationManager
+from ..platform_message_history_mgr import PlatformMessageHistoryManager
+from ..utils.active_event_registry import ActiveEventRegistry
 
 
 @dataclass
@@ -16,7 +19,18 @@ class Context:
     Attributes:
         conversation_manager: 与 Agent 共用的历史管理器引用。
         commands: 管理器加载成功后填入的命令名列表，不含斜杠。
+        provider_ltm_settings: Group context and history settings shared with the agent.
+        message_history_manager: Platform message storage, independent of agent history.
     """
 
     conversation_manager: ConversationManager
     commands: list[str] = field(default_factory=list)
+    provider_ltm_settings: dict[str, bool | int] = field(
+        default_factory=DEFAULT_LTM_SETTINGS.copy
+    )
+    message_history_manager: PlatformMessageHistoryManager = field(
+        default_factory=PlatformMessageHistoryManager
+    )
+    active_event_registry: ActiveEventRegistry = field(
+        default_factory=ActiveEventRegistry
+    )

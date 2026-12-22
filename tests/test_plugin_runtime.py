@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from astrbot_mini.api import AstrBotConfig as PluginConfig
 from astrbot_mini.api.event import AstrMessageEvent, filter
+from astrbot_mini.api.message_components import At
 from astrbot_mini.api.star import Context, Star
-from astrbot_mini.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot_mini.core.agent.tool import current_event
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.conversation_mgr import ConversationManager
@@ -53,10 +53,9 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.manager.terminate)
         await self.manager.reload()
         self.provider = MockProvider()
-        self.runner = ToolLoopAgentRunner(self.provider, plugin_tools=self.manager.llm_tools)
         self.config = AstrBotConfig(provider_name="mock", admins_id=[])
         self.scheduler = PipelineScheduler(PipelineContext(
-            self.config, self.manager, self.conversations, self.runner,
+            self.config, self.manager, self.conversations, self.provider,
         ))
         await self.scheduler.initialize()
         self.commands = next(p for p in self.manager.plugins if p.plugin_metadata.get("name") == "commands_lab")
@@ -73,7 +72,11 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         Returns:
             处理结束的事件，其中包含收集到的回复。
         """
-        event = RecordingEvent(AstrBotMessage(text, "learner", session, type=message_type))
+        message = AstrBotMessage(text, "learner", session, type=message_type)
+        if message_type is MessageType.GROUP_MESSAGE:
+            message.self_id = "bot"
+            message.message.insert(0, At(message.self_id))
+        event = RecordingEvent(message)
         await self.scheduler.execute(event)
         return event
 
@@ -88,7 +91,7 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         module.Plugin = plugin_type
         with tempfile.TemporaryDirectory() as directory:
             with (
-                patch("astrbot_mini.core.star.star_manager.import_module", return_value=module),
+                patch.dict(sys.modules, {module.__name__: module}),
                 patch("astrbot_mini.core.star.star_manager.get_astrbot_data_path", return_value=Path(directory)),
             ):
                 await self.manager.reload()
@@ -103,7 +106,7 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_argument_errors_bypass_handlers_and_model(self):
         """在发起任何 Agent 请求前拒绝缺失或无效参数。"""
-        with patch.object(self.runner, "_native_step") as run:
+        with patch.object(self.provider, "text_chat") as run:
             for text in ("/lab greet", "/lab greet 小明 invalid"):
                 event = await self.execute(text)
                 self.assertEqual(len(event.get_extra("replies")), 1)
@@ -116,7 +119,7 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
         event = await self.execute("/lab echo hello   plugin world")
         self.assertEqual(event.get_extra("replies"), ["[MiniAstrBot] hello plugin world"])
         unknown = await self.execute("/laboratory echo hello")
-        self.assertIn("未知命令", unknown.get_extra("replies")[0])
+        self.assertIn("/laboratory echo hello", unknown.get_extra("replies")[0])
 
     async def test_group_body_lists_children_without_model(self):
         """验证根指令组和嵌套指令组只提供声明及子命令帮助。"""
@@ -247,7 +250,7 @@ class PluginRuntimeTests(unittest.IsolatedAsyncioTestCase):
             event.stop_event()
 
         self.manager.star_handlers.append(StarHandlerMetadata(stop, [], "stop", EventType.OnLLMRequestEvent))
-        with patch.object(self.runner, "step_until_done") as run:
+        with patch.object(self.provider, "text_chat") as run:
             event = await self.execute("/study question")
             run.assert_not_called()
         self.assertEqual(len(event.get_extra("replies")), 1)

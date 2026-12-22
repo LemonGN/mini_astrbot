@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from astrbot_mini.api.event import AstrMessageEvent, MessageEventResult
 from astrbot_mini.api.provider import LLMResponse
 from astrbot_mini.api.star import Context
-from astrbot_mini.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.conversation_mgr import ConversationManager
 from astrbot_mini.core.pipeline.context import PipelineContext
@@ -31,13 +30,13 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
         self.manager = PluginManager(Context(self.conversations))
         self.addAsyncCleanup(self.manager.terminate)
         await self.manager.reload()
-        self.runner = ToolLoopAgentRunner(MockProvider())
+        self.provider = MockProvider()
         self.scheduler = PipelineScheduler(
             PipelineContext(
                 AstrBotConfig(provider_name="mock"),
                 self.manager,
                 self.conversations,
-                self.runner,
+                self.provider,
             )
         )
         await self.scheduler.initialize()
@@ -71,7 +70,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_round_trip_and_reply_order(self) -> None:
         """先回复进度，再发送模型答案，最后校验计算结果。"""
         with patch.object(
-            self.runner.provider,
+            self.provider,
             "text_chat",
             side_effect=[
                 LLMResponse(
@@ -161,7 +160,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
                 "astrbot_mini.core.star.star_manager", level="ERROR"
             ) as logs,
             patch.object(
-                self.runner.provider,
+                self.provider,
                 "text_chat",
                 return_value=LLMResponse(completion_text="42"),
             ),
@@ -206,7 +205,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(text=text),
                 patch.object(
-                    self.runner.provider,
+                    self.provider,
                     "text_chat",
                     return_value=LLMResponse(completion_text=answer),
                 ),
@@ -217,7 +216,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_integer_arguments_preserve_precision(self) -> None:
         """验证参数不会先转换为浮点数而丢失超出浮点精确范围的整数精度。"""
         with patch.object(
-            self.runner.provider,
+            self.provider,
             "text_chat",
             return_value=LLMResponse(completion_text="9007199254740994"),
         ) as chat:
@@ -230,7 +229,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_arguments_do_not_call_the_agent(self) -> None:
         """在请求模型前拒绝缺失、多余或非数值参数。"""
-        with patch.object(self.runner, "_native_step") as run:
+        with patch.object(self.provider, "text_chat") as run:
             for text, expected_error in (
                 ("/add", "Missing argument: left. Usage: /add <left> <right>"),
                 ("/add 1", "Missing argument: right. Usage: /add <left> <right>"),
@@ -252,7 +251,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_incorrect_model_answer_is_reported(self) -> None:
         """将模型最终答案与本地独立计算的和进行比较。"""
         with patch.object(
-            self.runner.provider,
+            self.provider,
             "text_chat",
             new=AsyncMock(return_value=LLMResponse(completion_text="41")),
         ) as chat:
@@ -267,7 +266,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
         for answer in ("42", "4.2e1", "42.000"):
             with self.subTest(answer=answer):
                 with patch.object(
-                    self.runner.provider,
+                    self.provider,
                     "text_chat",
                     new=AsyncMock(return_value=LLMResponse(completion_text=answer)),
                 ):
@@ -279,7 +278,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
         for answer in ("42 or 43", "NaN", "Infinity", "42 apples"):
             with self.subTest(answer=answer):
                 with patch.object(
-                    self.runner.provider,
+                    self.provider,
                     "text_chat",
                     new=AsyncMock(return_value=LLMResponse(completion_text=answer)),
                 ):
@@ -294,7 +293,7 @@ class AdditionPluginTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.conversations.save_history("terminal:FriendMessage:local", original)
         with patch.object(
-            self.runner.provider,
+            self.provider,
             "text_chat",
             new=AsyncMock(side_effect=RuntimeError("Provider unavailable")),
         ):

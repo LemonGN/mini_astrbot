@@ -1,7 +1,7 @@
 """统一装饰回复：让插件和模型的结果使用相同的展示前缀。
 
 添加机器人名称的行为原来就有；【第二阶段调整】通过 @register_stage 参与注册与异步初始化。
-这里操作 event.result，不修改 ConversationManager 中已经保存的模型历史。(前边阶段的操作都是改会话历史的，这里不改)
+本阶段只装饰 event.result，ConversationManager 保存模型会话所用的协议消息。
 """
 
 import logging
@@ -32,6 +32,7 @@ class ResultDecorateStage(Stage[None]):
                 EventType.OnDecoratingResultEvent, event
             )
         if event.result is not None and not event.is_stopped():
+            # 【第四次调整】把前缀插成独立的 Plain，原链里的提及、图片和引用按原顺序交给平台。
             prefix = f"[{self.ctx.config.bot_name}]"
             event.result.chain.insert(
                 0, Plain(prefix if event.result.chain else f"{prefix} ")

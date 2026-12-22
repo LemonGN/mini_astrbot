@@ -6,7 +6,7 @@
 """
 
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 
 from ....message.message_event_result import MessageEventResult
@@ -62,72 +62,62 @@ class StarRequestSubStage(Stage[ProviderRequest | None]):
                 parameters = event.get_extra("handlers_parsed_params", {}).get(
                     metadata.handler_full_name, {}
                 )
-                output = metadata.handler(event, **parameters)  # 输入参数，调用 handler
-                # 注意： handler 的类型是：
-                #  Callable[...,Awaitable[None] | AsyncGenerator[MessageEventResult | ProviderRequest, None],]
-                if isinstance(output, AsyncGenerator):  #
-                    has_yielded = False
-                    # 与调度器、ProcessStage 的 aclosing 连成清理链：外层关闭时，最内层插件生成器也会被关闭。
-                    async with aclosing(output):
-                        async for result in output:
-                            has_yielded = True
-                            # 插件这一层 yield 的是回复数据；保存到 event.result 后，再用 yield None 向外层发控制信号。
-                            if isinstance(result, MessageEventResult):
-                                # 【第三次调整】标记插件已准备回复，后续不会额外触发默认模型聊天。
-                                event.set_extra("plugin_handled", True)
-                                # plugin_handled 表示这条消息已经有插件产出了回复，或安排了模型请求；插件流程结束后，不需要再走框架的默认兜底处理
-                                event.set_result(result)
-                                yield None
-                            # 【第二阶段新增分支】把请求原样交回 ProcessStage，本子阶段不调用 Runner 或 SDK。
-                            elif isinstance(result, ProviderRequest):
-                                event.set_extra("plugin_handled", True)
-                                # 先清掉可能遗留的纯文本结果，避免模型请求分支误发送上一条回复。
-                                event.clear_result()
-                                yield result
-                            # 【第三次调整】生成器可空产出交出控制权，也可通过 set_result() 准备回复。
-                            elif (
-                                result is None
-                            ):  # 插件set result了， 不用在这里 set result了
-                                if (
-                                    event.get_result() is not None
-                                ):  # 如果插件没产生结果或者模型调用，那就不置位，让外边继续进行
-                                    event.set_extra("plugin_handled", True)
-                                yield None
-                            else:
-                                raise TypeError(
-                                    "Plugins must yield MessageEventResult or ProviderRequest."
-                                )
+                async with aclosing(
+                    call_handler(event, metadata.handler, **parameters)
+                ) as outputs:
+                    async for result in outputs:
+                        if isinstance(result, ProviderRequest):
                             event.clear_result()
-                    # 生成器提前 return 时也交出一次下游控制权，和 AstrBot 的 call_handler 一致。
-                    if not has_yielded and not event.is_stopped():
-                        if event.get_result() is not None:
-                            event.set_extra("plugin_handled", True)
-                        yield None
-                else:  # 如果是 Awaitable
-                    # 普通协程插件自行 set_result，例如 /sid；等待结束后同样让外层执行一次下游。
-                    # 【第三次调整】协程处理器既可设置事件结果，也可直接返回文本结果对象。
-                    result = await output
-                    if isinstance(result, MessageEventResult):
-                        event.set_result(result)
-                    elif result is not None:
-                        raise TypeError(
-                            "Coroutine handlers must return a result or None."
-                        )
-                    if event.get_result() is not None:
-                        event.set_extra("plugin_handled", True)
-                    yield None  # RECALL: 结果不通过yield传递， 而是通过 result
-            # 【第三次调整】普通插件异常记录并回复提示，后续处理器可继续；取消不在此处吞掉。
+                            yield result
+                        else:
+                            if isinstance(result, MessageEventResult):
+                                event.set_result(result)
+                            elif result is not None:
+                                raise TypeError(
+                                    "Expected a message result or a provider request."
+                                )
+                            yield None
+                        event.clear_result()
+            # 【第三次调整】处理器出错时回复并停止传播；取消不在此处吞掉。
             except Exception:
                 logger.exception(
                     "[plugin] Handler %s failed.", metadata.handler_full_name
                 )
-                event.set_extra("plugin_handled", True)
-                event.set_result(
-                    event.plain_result(
-                        f"Plugin handler failed: {metadata.handler_name}."
+                if event.is_at_or_wake_command and not event.is_stopped():
+                    event.set_result(
+                        event.plain_result(
+                            f"Plugin handler failed: {metadata.handler_name}."
+                        )
                     )
-                )
-                yield None
+                    yield None
+                event.stop_event()
+                return
             finally:
                 # 正常结束、发送异常或外层提前关闭时都会清理，避免下一处理器沿用旧结果。
                 event.clear_result()  # 插件结束后， 清空 result
+
+
+async def call_handler(
+    event: AstrMessageEvent, handler: Callable, /, **parameters
+) -> AsyncGenerator[MessageEventResult | ProviderRequest | None, None]:
+    """将协程的返回值和异步生成器的产出统一交给下游处理。
+
+    Args:
+        event: 正在处理的消息事件。
+        handler: 唤醒阶段选中的插件绑定方法。
+        **parameters: 为当前处理器解析出的参数。
+
+    Yields:
+        逐个交出插件结果。若异步生成器没有产出且事件仍在处理，则补发一次空信号。
+    """
+    output = handler(event, **parameters)
+    if not isinstance(output, AsyncGenerator):
+        yield await output
+        return
+    has_yielded = False
+    async with aclosing(output):
+        async for result in output:
+            has_yielded = True
+            yield result
+    if not has_yielded and not event.is_stopped():
+        yield None

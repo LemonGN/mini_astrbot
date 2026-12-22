@@ -131,9 +131,7 @@ class HandlerRegistryTests(unittest.IsolatedAsyncioTestCase):
         DuplicatePlugin.__module__ = module.__name__
         module.DuplicatePlugin = DuplicatePlugin
         manager = PluginManager(Context(ConversationManager()))
-        with patch(
-            "astrbot_mini.core.star.star_manager.import_module", return_value=module
-        ):
+        with patch.dict(sys.modules, {module.__name__: module}):
             with self.assertRaisesRegex(RuntimeError, "Duplicate command"):
                 await manager.reload()
         self.assertEqual(len(closed), 1)
@@ -164,9 +162,7 @@ class HandlerRegistryTests(unittest.IsolatedAsyncioTestCase):
         InvalidHookPlugin.__module__ = module.__name__
         module.InvalidHookPlugin = InvalidHookPlugin
         manager = PluginManager(Context(ConversationManager()))
-        with patch(
-            "astrbot_mini.core.star.star_manager.import_module", return_value=module
-        ):
+        with patch.dict(sys.modules, {module.__name__: module}):
             with self.assertRaisesRegex(TypeError, "must be coroutines"):
                 await manager.reload()
         self.assertEqual(manager.plugins, [])

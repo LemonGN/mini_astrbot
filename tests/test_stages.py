@@ -6,11 +6,22 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from astrbot_mini.api.message_components import At, BaseMessageComponent, Image, Plain
+from astrbot_mini.core.agent.events import (
+    MessageCompleted,
+    OutputReady,
+    RequestFinished,
+    RequestStarted,
+    TurnFinished,
+    TurnPrepared,
+    TurnStarted,
+)
+from astrbot_mini.core.agent.runtime import AgentInput
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot_mini.core.pipeline.rate_limit_check import stage as rate_limit
 from astrbot_mini.core.platform.astrbot_message import AstrBotMessage
 from astrbot_mini.core.platform.sources.web.web_event import WebMessageEvent
+from astrbot_mini.core.provider.entities import LLMResponse
 from astrbot_mini.core.star.filter import (
     CommandFilter,
     EventMessageType,
@@ -44,7 +55,6 @@ AGENT_TURN = [
     "ToolLoopAgentRunner.step · 第 1 轮",
     "ToolLoopAgentRunner._native_step",
     "ToolLoopAgentRunner._recorded_responses",
-    "MainAgentSession.persist_llm_response",
     "OnLLMResponseEvent",
     "NativeAgentSession._finish_turn",
 ]
@@ -202,7 +212,7 @@ class StageFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.core.scheduler.execute(event)
 
         self.assertIn("ProcessStage", event.stage_trace)
-        self.assertNotIn("AgentRequestSubStage", event.stage_trace)
+        self.assertNotIn("OnLLMRequestEvent", event.stage_trace)
         self.assertEqual(event.updates, [])
 
     async def test_rate_limit_discard_and_stall(self) -> None:
@@ -233,21 +243,83 @@ class StageFlowTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(len(event.updates), 1)
 
-    async def test_third_party_demo_runs_without_local_provider(self) -> None:
-        """Exercise the alternate route with normalized input and no local history."""
-        await self.core.initialize(AstrBotConfig(agent_runner_type="third-party-demo"))
-        event = WebMessageEvent(AstrBotMessage("hello\r\nworld\r!", "learner", "A"))
-        await self.core.scheduler.execute(event)
+    async def test_unsupported_runtime_is_rejected(self) -> None:
+        """旧版离线演示配置应明确报错，避免意外请求真实模型。"""
+        with self.assertRaisesRegex(ValueError, "local"):
+            AstrBotConfig(agent_runner_type="third-party-demo")
+
+    async def test_session_serializes_turns_and_journal_is_replayable(self):
+        """T1 无需消费事件即可完成回合，排队请求必须读到刚提交的历史。"""
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        ctx = self.core.scheduler.ctx
+        runtime = ctx.agent_runtimes["astrbot"]
+        session = await runtime.open_session(ORIGIN)
+        self.assertIs(await runtime.open_session(ORIGIN), session)
+        entered, release = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def chat(messages, *, tools):
+            seen.append([m.content for m in messages])
+            if len(seen) == 1:
+                entered.set()
+                await release.wait()
+            return LLMResponse("回答")
+
+        ctx.provider.text_chat = chat
+        first, second = [
+            WebMessageEvent(AstrBotMessage(text, "learner", "A"))
+            for text in ("一", "二")
+        ]
+        a = await session.run_turn(AgentInput(first))
+        self.addAsyncCleanup(a.cancel)
+        await asyncio.wait_for(entered.wait(), 2)
+        b = await session.run_turn(AgentInput(second))
+        self.addAsyncCleanup(b.cancel)
+        await asyncio.sleep(0)
+        self.assertEqual(seen, [["一"]])
+        release.set()
+        await asyncio.wait_for(asyncio.gather(a.result(), b.result()), 2)
+        self.assertEqual(seen[1], ["一", "回答", "二"])
+        events = [event async for event in a.events()]
         self.assertEqual(
-            event.stage_trace,
-            TOP_LEVEL[:-2]
-            + LISTENER
-            + ["AgentRequestSubStage", "ThirdPartyAgentSubStage"]
-            + SENT_TAIL
-            + TAIL,
+            [type(event.payload) for event in events],
+            [
+                TurnStarted,
+                TurnPrepared,
+                RequestStarted,
+                RequestFinished,
+                MessageCompleted,
+                OutputReady,
+                TurnFinished,
+            ],
         )
-        self.assertEqual(
-            event.updates[0]["text"], "[MiniAstrBot] 第三方 Agent 演示：hello\nworld\n!"
-        )
-        self.assertIsNone(self.core.provider_manager.provider)
-        self.assertEqual(self.core.conversation_manager.get_history(ORIGIN), [])
+        self.assertEqual(events[-2].payload.target_umo, ORIGIN)
+        self.assertEqual(events[-2].payload.content, events[-1].payload.result.content)
+        self.assertEqual(events[2].payload.request_id, events[3].payload.request_id)
+        self.assertEqual(events, [event async for event in a.events()])
+        self.assertTrue(all(event.turn_id == a.id for event in events))
+
+    async def test_reset_stops_inflight_model_before_history_commit(self):
+        """同一会话的重置命令可以在模型等待期间执行，旧结果不会覆盖清空操作。"""
+        await self.core.initialize(AstrBotConfig(provider_name="mock"))
+        started = asyncio.Event()
+
+        async def wait_for_cancel(messages, *, tools):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.core.scheduler.ctx.provider.text_chat = wait_for_cancel
+        first = WebMessageEvent(AstrBotMessage("请求", "learner", "A"))
+        reset = WebMessageEvent(AstrBotMessage("/reset", "learner", "A"))
+        task = asyncio.create_task(self.core.scheduler.execute(first))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(self.core.scheduler.execute(reset), 2)
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            self.assertTrue(first.is_stopped())
+            self.assertIn("已清空", reset.updates[0]["text"])
+            self.assertEqual(self.core.conversation_manager.get_history(ORIGIN), [])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

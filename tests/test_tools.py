@@ -144,23 +144,28 @@ class AgentToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(expected, messages[2].content)
 
     async def test_step_limit_finishes_every_call_and_closes_the_turn(self) -> None:
-        """Bound model requests even when every response requests another tool."""
+        """工具轮数耗尽后，保留所有工具结果并撤掉工具，再请求一次总结。"""
         provider = AsyncMock(spec=Provider)
-        provider.text_chat.return_value = LLMResponse(
-            tool_calls=[
-                ToolCall("calculate", {"expression": "1 + 2"}, id="one"),
-                ToolCall("calculate", {"expression": "3 * 4"}, id="two"),
-            ]
-        )
+        provider.text_chat.side_effect = [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall("calculate", {"expression": "1 + 2"}, id="one"),
+                    ToolCall("calculate", {"expression": "3 * 4"}, id="two"),
+                ]
+            ),
+            LLMResponse(completion_text="3 和 12"),
+        ]
         messages = [Message(role="user", content="Calculate repeatedly.")]
-
         answer = await ToolLoopAgentRunner(provider).run(messages, max_steps=1)
-
-        provider.text_chat.assert_awaited_once()
-        self.assertIn("最大模型调用次数", answer.completion_text)
+        self.assertEqual(provider.text_chat.await_count, 2)
+        self.assertEqual(provider.text_chat.await_args.kwargs["tools"], [])
+        self.assertEqual(
+            messages[-2].content, ToolLoopAgentRunner.MAX_STEPS_REACHED_PROMPT
+        )
+        self.assertEqual(answer.completion_text, "3 和 12")
         self.assertEqual(
             [item.role for item in messages],
-            ["user", "assistant", "tool", "tool", "assistant"],
+            ["user", "assistant", "tool", "tool", "user", "assistant"],
         )
         self.assertEqual([item.tool_call_id for item in messages[2:4]], ["one", "two"])
         self.assertEqual(messages[-1].content, answer.completion_text)

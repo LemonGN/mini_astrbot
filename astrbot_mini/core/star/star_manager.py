@@ -50,9 +50,9 @@ class PluginManager:
             ValueError: 插件元数据或配置格式无效。
         """
         await self.terminate()
-        # modules = [("astrbot_mini.builtin_stars.builtin_commands.main", None)]
         modules: list[tuple[str, Path | None]] = [
-            ("astrbot_mini.builtin_stars.builtin_commands.main", None)
+            ("astrbot_mini.builtin_stars.astrbot.main", None),
+            ("astrbot_mini.builtin_stars.builtin_commands.main", None),
         ]
         plugin_root = get_astrbot_data_path() / "plugins"
         # 扫描插件文件夹， <路径字符串,路径>添加到modules
@@ -133,9 +133,10 @@ class PluginManager:
                     # 【第三次调整】收集插件工具和指令组；工具名冲突时中止加载并清理资源。
                     tool_name = getattr(declaration, "llm_tool_name", None)
                     if isinstance(tool_name, str):
-                        if tool_name == "calculate" or any(
-                            tool.name == tool_name for tool in self.llm_tools
-                        ):
+                        if tool_name in {
+                            "calculate",
+                            "get_group_message_history",
+                        } or any(tool.name == tool_name for tool in self.llm_tools):
                             raise RuntimeError(f"Duplicate tool: {tool_name}")
                         self.llm_tools.append(
                             FunctionTool.from_handler(tool_name, declaration)
@@ -252,7 +253,7 @@ reload():
         清空插件列表、处理器列表、命令字典、工具列表等
 
     准备“要加载的模块列表”：
-        先加入内置命令插件
+        Load the built-in message observers and command plugin first.
 
         扫描 data/plugins 下的子目录：
             如果它是目录

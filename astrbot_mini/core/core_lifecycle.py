@@ -36,7 +36,6 @@ Task 任务对象： .done()返回是否结束T/F
 import asyncio
 import logging
 
-from .agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from .config import AstrBotConfig
 from .conversation_mgr import ConversationManager
 from .event_bus import EventBus
@@ -59,9 +58,10 @@ class AstrBotCoreLifecycle:
         config: 当前配置，传给 Provider 与流水线使用同一份引用。
         event_queue: 平台和总线共用的消息队列，None 表示输入结束。
         conversation_manager: 插件和 Agent 共用的内存历史管理器。
+        platform_message_history_manager: Persistent group archive shared with plugins.
         provider_manager: 所选模型服务的创建、获取和关闭入口。
         plugin_manager: 插件实例、命令与处理器元数据的管理器。
-        scheduler: 已初始化的九阶段流水线。
+        scheduler: 【第四次调整】已初始化的九个顶层阶段。
         event_bus: 消费队列并创建事件执行任务的总线。
         platform_manager: 管理当前选定的终端或网页输入适配器。
         _tasks: 【第二阶段新增】受本对象监管的平台与总线任务。
@@ -86,25 +86,26 @@ class AstrBotCoreLifecycle:
         # 所有生产端和消费端必须共享这个队列。None 是输入结束哨兵，不是空白消息事件。
         self.event_queue: asyncio.Queue[AstrMessageEvent | None] = asyncio.Queue()
         # 只创建一个会话服务，再把它传给插件 Context 与 PipelineContext；传递引用不会复制历史。
-        self.conversation_manager = ConversationManager()
+        self.conversation_manager = (
+            ConversationManager()
+        )  # 有个 historys: [session_id, 会话历史]
         self.provider_manager = ProviderManager(config)
-        if config.agent_runner_type == "local":
-            await self.provider_manager.initialize()
+        await self.provider_manager.initialize()
         # Context 面向插件暴露较小的服务集合；插件通过它使用历史服务，不自行创建管理器。
         # 例如 /reset 需要使用插件管理器
-        self.plugin_manager = PluginManager(Context(self.conversation_manager))
+        plugin_context = Context(
+            self.conversation_manager,
+            provider_ltm_settings=config.provider_ltm_settings,
+        )
+        self.platform_message_history_manager = plugin_context.message_history_manager
+        self.plugin_manager = PluginManager(plugin_context)
         await self.plugin_manager.reload()
-        # runner 和 context 是本方法的局部变量，最终经 scheduler.ctx 保持可达。
-        # Runner 引用 ProviderManager 已创建的同一个 Provider，不再次初始化模型客户端。
-        # 【第三次调整】将插件工具注册表接入原有 Agent 工具循环，复用同一个 Provider。
-        runner = None
-        if config.agent_runner_type == "local":
-            runner = ToolLoopAgentRunner(
-                self.provider_manager.get_provider(),
-                plugin_tools=self.plugin_manager.llm_tools,
-            )
+        # 共享模型服务。每个回合在读取历史后创建自己的执行器。
         context = PipelineContext(
-            config, self.plugin_manager, self.conversation_manager, runner
+            config,
+            self.plugin_manager,
+            self.conversation_manager,
+            self.provider_manager.get_provider(),
         )
         self.scheduler = PipelineScheduler(context)
         # 先完成阶段注册、实例化和 initialize，再允许事件进入流水线。
@@ -121,11 +122,8 @@ class AstrBotCoreLifecycle:
         # 【第三次调整】所有组件初始化完成后，新增一次框架加载完成钩子的分发。
         await self.plugin_manager.call_event(EventType.OnAstrBotLoadedEvent)
 
-    async def start(self, demo: bool = False) -> None:
+    async def start(self) -> None:
         """【第二阶段调整】共同监管平台任务和总线任务，让异常能够传回入口。
-
-        Args:
-            demo: 是否重放固定输入样例。
 
         Raises:
             RuntimeError: 总线先退出，但终端仍可能等待事件完成。
@@ -135,9 +133,7 @@ class AstrBotCoreLifecycle:
         # task 可以看做驱动系统运行的马达，提供动力
         # 知识点： 关于“任务对象”
         dispatch_task = asyncio.create_task(self.event_bus.dispatch())  # 总线
-        platform_task = asyncio.create_task(
-            self.platform_manager.run(demo=demo)
-        )  # 平台
+        platform_task = asyncio.create_task(self.platform_manager.run())  # 平台
         self._tasks = [dispatch_task, platform_task]
         # （新）关注平台和总线这两个任务，等到至少一个任务结束，就让 start() 继续往下执行，检查发生了什么
         # （新）等待任一入口任务结束，便能及时发现总线异常，避免终端永远等待 completed。

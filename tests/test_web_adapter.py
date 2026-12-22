@@ -5,18 +5,23 @@ import json
 import re
 import sys
 import unittest
+from base64 import b64decode
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
     import flask
     import httpx
+    from openai import AsyncOpenAI
 except ImportError:
     flask = None
 
 from astrbot_mini.core.config import AstrBotConfig
 from astrbot_mini.core.core_lifecycle import AstrBotCoreLifecycle
+
+SAMPLE_PATH = Path(__file__).resolve().parents[1] / "data/plugins/image_reply/sample.png"
 
 
 @unittest.skipIf(flask is None, "Install mini_astrbot/requirements.txt to test Flask.")
@@ -83,6 +88,76 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.text)
         self.assertIsInstance(self.adapter.app, flask.Flask)
+
+    async def test_upload_reaches_deepseek_and_remains_in_the_session(self) -> None:
+        """Verify the real SDK sends the original PNG and includes it in follow-ups."""
+        from astrbot_mini.core.provider.sources.deepseek_source import DeepSeekProvider
+
+        requests = []
+
+        async def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "图片里有一座山。"},
+            }]})
+
+        client = AsyncOpenAI(
+            api_key="test-image-key", base_url="https://api.deepseek.com",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+        with patch("astrbot_mini.core.provider.sources.deepseek_source.AsyncOpenAI", return_value=client):
+            provider = DeepSeekProvider(AstrBotConfig(deepseek_api_key="test-image-key", deepseek_model="deepseek-flash"))
+        self.addAsyncCleanup(provider.close)
+        self.lifecycle.scheduler.ctx.provider = provider
+
+        sample = SAMPLE_PATH.read_bytes()
+        fields = {"client_id": "browser", "session_id": "A"}
+        for request_id, text in (("picture", "图片里有什么？"), ("no-caption", "")):
+            response = await self.client.post(
+                "/api/messages", data={**fields, "request_id": request_id, "text": text},
+                files={"image": ("sample.bin", sample, "application/octet-stream")},
+            )
+            self.assertEqual(response.status_code, 202)
+        response = await self.client.post("/api/messages", json={
+            **fields, "request_id": "follow-up", "text": "山是什么颜色？",
+        })
+        self.assertEqual(response.status_code, 202)
+        updates = await self.collect({"picture", "no-caption", "follow-up"})
+        self.assertEqual([item["text"] for item in updates if item["type"] == "reply"], [
+            "[MiniAstrBot] 图片里有一座山。",
+        ] * 3)
+        first_user = requests[0]["messages"][1]
+        self.assertEqual(first_user["content"][0], {"type": "text", "text": "图片里有什么？"})
+        image_url = first_user["content"][1]["image_url"]["url"]
+        self.assertTrue(image_url.startswith("data:image/png;base64,"))
+        self.assertEqual(b64decode(image_url.split(",", 1)[1]), sample)
+        self.assertEqual(requests[1]["messages"][-1]["content"][0]["text"], "请描述这张图片。")
+        self.assertEqual(requests[2]["messages"][1], first_user)
+        self.assertEqual(requests[2]["messages"][-1]["content"], "山是什么颜色？")
+
+    async def test_plugin_replies_with_a_renderable_png(self) -> None:
+        """Check /image sends the bundled picture through the response pipeline."""
+        response = await self.client.post("/api/messages", json={
+            "client_id": "browser", "request_id": "plugin-image", "session_id": "A", "text": "/image",
+        })
+        self.assertEqual(response.status_code, 202)
+        updates = await self.collect({"plugin-image"})
+        reply = next(item for item in updates if item["type"] == "reply")
+        self.assertEqual([part["type"] for part in reply["parts"]], ["text", "text", "image"])
+        image_url = reply["parts"][-1]["url"]
+        self.assertTrue(image_url.startswith("data:image/png;base64,"))
+        self.assertEqual(b64decode(image_url.split(",", 1)[1]), SAMPLE_PATH.read_bytes())
+        self.assertNotIn("AgentRequestSubStage", updates[-1]["stages"])
+
+    async def test_image_upload_rejects_bad_format_and_oversized_files(self) -> None:
+        """Validate the content rather than trusting the uploaded MIME type."""
+        fields = {"client_id": "browser", "request_id": "bad-image", "session_id": "A", "text": ""}
+        for contents, status in ((b"not a PNG", 400), (b"\0" * (5 * 1024**2 + 1), 413)):
+            response = await self.client.post("/api/messages", data=fields, files={"image": ("test.png", contents, "image/png")})
+            self.assertEqual(response.status_code, status)
+            self.assertIn("error", response.json())
+        self.assertTrue(self.lifecycle.event_queue.empty())
 
     # 【第三次调整】新增测试：页面目录与实际声明一致，且不包含配置值或模型密钥。
     async def test_learning_catalog_matches_loaded_declarations(self) -> None:
@@ -165,7 +240,7 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
         catalog = json.loads(re.search(r'id="learning-catalog">(.*?)</script>', page, re.S).group(1))
         self.assertTrue(catalog["is_admin"])
 
-    async def test_other_session_replies_while_same_session_waits(self) -> None:
+    async def test_plugin_wait_does_not_block_other_commands(self) -> None:
         """通过显式同步验证并发顺序，不依赖运行速度或固定等待时间。"""
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -213,8 +288,8 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(response.status_code, 202)
-            updates = await self.collect({"b1"})
-            self.assertFalse(
+            updates = await self.collect({"a2", "b1"})
+            self.assertTrue(
                 any(
                     item["request_id"] == "a2" and item["type"] == "reply"
                     for item in updates
@@ -230,10 +305,10 @@ class WebAdapterTests(unittest.IsolatedAsyncioTestCase):
             updates = await self.collect({"a1", "a2", "b1"})
             replies = [item for item in updates if item["type"] == "reply"]
             self.assertEqual(
-                [item["request_id"] for item in replies], ["a1", "b1", "a1", "a2"]
+                [item["request_id"] for item in replies], ["a1", "a2", "b1", "a1"]
             )
             self.assertEqual(replies[0]["text"], "[MiniAstrBot] first")
-            self.assertEqual(replies[2]["text"], "[MiniAstrBot] last")
+            self.assertEqual(replies[-1]["text"], "[MiniAstrBot] last")
         finally:
             release.set()
 

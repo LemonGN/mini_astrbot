@@ -47,24 +47,20 @@ class ProviderManager:
         elif self.config.provider_name == "deepseek":
             # 用户选择真实服务时，配置错误必须显式暴露，避免误以为已调用真实模型。
             if not self.config.deepseek_api_key.strip():
-                raise RuntimeError(
-                    "Set DEEPSEEK_API_KEY before starting DeepSeek. "
-                    "Use --provider mock for offline practice."
-                )
+                raise RuntimeError("Set DEEPSEEK_API_KEY before starting DeepSeek.")
             try:
                 # 延迟导入让离线教学模式在未安装 SDK 的环境中也能运行。因为毕竟不是没有sdk就没法用miniastrbot了
                 from .sources.deepseek_source import DeepSeekProvider
             except ImportError:
                 raise RuntimeError(
-                    "Install the SDK with: python -m pip install "
-                    "-r mini_astrbot/requirements.txt"
+                    "Install the SDK with: python -m pip install -r requirements.txt"
                 ) from None
             self.provider = DeepSeekProvider(self.config)
             logger.info(
                 "[provider] DeepSeek initialized: model=%s", self.config.deepseek_model
             )
         else:
-            raise RuntimeError("Unknown provider; choose deepseek or mock.")
+            raise RuntimeError("Unknown provider.")
 
     async def terminate(self) -> None:
         """在事件循环退出前关闭客户端；尚未创建实例时无需清理。"""

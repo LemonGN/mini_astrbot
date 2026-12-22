@@ -8,7 +8,7 @@
 
 1. 一条消息对应一个 `event` 对象，当前消息的各阶段共享这个对象。
 2. 回复通常保存在 `event.result` 中；外层的 `yield None` 主要传递“可以运行下游了”的控制信号。
-3. 真正调用自身的递归位于 `PipelineScheduler.execute()`；插件与各子阶段之间主要是嵌套的异步生成器迭代。
+3. `PipelineScheduler.execute()` 调用 `_process_stages()`，后者负责递归；插件与各子阶段之间主要是嵌套的异步生成器迭代。
 
 ## 1. 源码阅读地图
 
@@ -18,13 +18,14 @@
 | --- | --- |
 | 先初始化、再启动、最终清理 | [initial_loader.py](astrbot_mini/core/initial_loader.py)、[core_lifecycle.py](astrbot_mini/core/core_lifecycle.py) |
 | 输入转换成事件并入队 | [platform.py](astrbot_mini/core/platform/platform.py)、[terminal_adapter.py](astrbot_mini/core/platform/sources/terminal/terminal_adapter.py)、[web_adapter.py](astrbot_mini/core/platform/sources/web/web_adapter.py) |
-| 队列、事件任务、会话锁、完成通知 | [event_bus.py](astrbot_mini/core/event_bus.py) |
+| 队列、事件任务、完成通知 | [event_bus.py](astrbot_mini/core/event_bus.py) |
+| 回合调度、会话锁与事件日志 | [agent/runtime.py](astrbot_mini/core/agent/runtime.py)、[agent_output.py](astrbot_mini/core/agent_output.py) |
 | 共享消息状态与结果接口 | [astr_message_event.py](astrbot_mini/core/platform/astr_message_event.py)、[message_event_result.py](astrbot_mini/core/message/message_event_result.py) |
 | 装饰器声明、命令参数、指令组 | [filter.py](astrbot_mini/core/star/filter.py) |
 | 插件加载、处理器注册与优先级、协程钩子 | [star_manager.py](astrbot_mini/core/star/star_manager.py)、[star_handler.py](astrbot_mini/core/star/star_handler.py) |
 | 九个顶层阶段与递归调度 | [stage_order.py](astrbot_mini/core/pipeline/stage_order.py)、[scheduler.py](astrbot_mini/core/pipeline/scheduler.py) |
 | 匹配处理器、解析参数、组帮助 | [waking_check/stage.py](astrbot_mini/core/pipeline/waking_check/stage.py) |
-| 插件、未知命令、默认聊天的分流 | [process_stage/stage.py](astrbot_mini/core/pipeline/process_stage/stage.py) |
+| 插件、默认聊天的分流 | [process_stage/stage.py](astrbot_mini/core/pipeline/process_stage/stage.py) |
 | 调用插件并接收它的产出 | [star_request.py](astrbot_mini/core/pipeline/process_stage/method/star_request.py) |
 | Agent 分派、历史和模型钩子 | [agent_request.py](astrbot_mini/core/pipeline/process_stage/method/agent_request.py)、[internal.py](astrbot_mini/core/pipeline/process_stage/method/agent_sub_stages/internal.py) |
 | 模型与工具循环、事件注入 | [tool_loop_agent_runner.py](astrbot_mini/core/agent/runners/tool_loop_agent_runner.py)、[agent/tool.py](astrbot_mini/core/agent/tool.py) |
@@ -35,7 +36,7 @@
 ### 2.1 调用 async def 不等于已经执行完函数体
 
 ```python
-output = metadata.handler(event, **parameters)
+outputs = call_handler(event, metadata.handler, **parameters)
 ```
 
 这一步绑定参数、取得返回对象。后面怎样驱动，取决于函数类型：
@@ -77,7 +78,7 @@ InitialLoader 创建生命周期对象
         → 绑定命令方法
         → await 当前插件.initialize()
         → 所有插件加载完后，按 priority 从高到低排列处理器
-    → 创建 Runner，连接插件工具注册表
+    → 组装共享 Provider 和 Agent 运行时，每个回合单独创建 Runner
     → 初始化九个流水线阶段
     → 创建事件总线，初始化平台适配器
     → call_event(OnAstrBotLoadedEvent)
@@ -107,22 +108,13 @@ InitialLoader 创建生命周期对象
 
 ```text
 dispatch() 从队列取出 event
-    → 按 event.unified_msg_origin 找到会话锁
-    → create_task(_execute(event, lock))
+    → create_task(scheduler.execute(event))
     → 保存任务与事件的对应关系
     → 注册任务完成回调
     → 继续从队列取下一条消息
 ```
 
-`_execute()` 中：
-
-```text
-等待获得当前会话的锁
-    → await scheduler.execute(event)
-    → 本条流水线结束，释放锁
-```
-
-同一 UMO 的整条消息处理互斥，不同 UMO 的任务可以在异步等待时交错推进。这里不是每个插件方法都新建一个任务；插件生成器的产出主要由当前消息任务逐层驱动。
+`PipelineScheduler.execute()` 在活动事件表中登记当前任务，绑定 `current_event` 后开始处理。相同 UMO 的事件可以同时匹配插件。需要模型回复时，回合任务才进入 `AgentSession` 的执行锁，依次读取历史、运行工具循环、提交历史。`/reset` 可以取消同会话正在处理的其他消息。
 
 终端适配器每提交一条消息就等待 `event.completed`；WebUI 提交成功后可以先返回，回复和完成状态通过通知流持续提供。
 
@@ -136,7 +128,7 @@ dispatch() 从队列取出 event
 | 3 | `RateLimitStage` | 用每会话的滑动窗口限流，可等待下一个名额或丢弃 | 普通协程 |
 | 4 | `ContentSafetyCheckStage` | 检查输入文本是否包含禁用词 | 普通协程 |
 | 5 | `PreProcessStage` | 将正文换行统一成 LF | 普通协程 |
-| 6 | `ProcessStage` | 执行插件，或进入未知命令、默认聊天分支 | 异步生成器 |
+| 6 | `ProcessStage` | 处理插件产出，再决定是否进入默认聊天 | 异步生成器 |
 | 7 | `ResultDecorateStage` | 执行装饰钩子、添加机器人名称 | 普通协程 |
 | 8 | `RespondStage` | 调用平台发送，执行发送后钩子 | 普通协程 |
 
@@ -144,15 +136,14 @@ dispatch() 从队列取出 event
 ProcessStage
 ├── StarRequestSubStage        执行插件，交出回复或 ProviderRequest
 └── AgentRequestSubStage       校验、分派并在退出时清理请求
-    ├── InternalAgentSubStage  启动本地回合并消费回复
-    └── ThirdPartyAgentSubStage 委托独立 Agent，使用离线 Runner 演示
+    └── InternalAgentSubStage  打开内置 Agent 会话，提交回合并消费回复
 ```
 
-这 13 个类按具体类名去重。每条消息记录实际进入阶段的顺序，重复进入会留下重复项。以 `/helloworld` 为例，两个 Agent 实现都不会出现在轨迹中，最后两个顶层阶段各出现三次。启用了关键词检查并命中时，轨迹在 `ContentSafetyCheckStage` 结束，插件和 Agent 不会收到该事件。
+9 个顶层阶段和 3 个子阶段按实际执行顺序记录，重复进入会留下重复项。`/helloworld` 的三条回复都会进入装饰和发送阶段，空结果不会发送。命中禁用词时，轨迹在 `ContentSafetyCheckStage` 结束。
 
 ### 阶段设置与实验
 
-编辑 [data/cmd_config.json](data/cmd_config.json)，然后重启 Mini。缺少文件或字段时使用下表的默认值。会话键可以用 `/sid` 查看，终端默认是 `terminal:FriendMessage:local`，网页第一个会话是 `web:FriendMessage:S1`。
+编辑 [data/cmd_config.json](data/cmd_config.json)，然后重启 Mini。缺少文件或字段时使用下表的默认值。会话键可以用 `/sid` 查看，终端默认是 `terminal:FriendMessage:local`，网页首个私聊是 `web:FriendMessage:A`，首个群聊是 `web:GroupMessage:G1`。
 
 | JSON 字段 | 默认值 | 行为 |
 | --- | --- | --- |
@@ -162,20 +153,16 @@ ProcessStage
 | `rate_limit_seconds` | `10` | 滑动窗口长度，单位为秒。 |
 | `rate_limit_strategy` | `"discard"` | `"discard"` 停止传播，`"stall"` 异步等待。等待时其他会话可继续处理。 |
 | `blocked_keywords` | `[]` | 字面关键词的字符串数组，忽略大小写。命中后停止传播。 |
-| `agent_runner_type` | `"local"` | `"local"` 选择内置 Agent，`"third-party-demo"` 运行第三方分支的离线演示。 |
-
-要体验第三方分支，在 JSON 中把 `agent_runner_type` 改为 `"third-party-demo"`，再从 `mini_astrbot` 目录启动终端版。
-
-```powershell
-python -X utf8 main.py --platform terminal
-```
-
-输入 `hello` 或 `/ask hello`，观察 `AgentRequestSubStage → ThirdPartyAgentSubStage`。演示 Runner 在本进程内根据本轮提示词生成固定格式的回复，仍会触发请求与响应钩子，无需模型密钥。要恢复内置 Agent，将 `agent_runner_type` 改回 `"local"` 后重启。预处理按 Mini 的纯文本能力实现，原版的媒体路径映射与语音转写可对照上游源码学习。
+| `agent_runner_type` | `"local"` | Mini 仅实现内置 Agent。其他取值会在启动时报告配置错误。 |
+| `provider_ltm_settings.group_icl_enable` | `false` | 收集群聊发言，向下次被唤醒的模型请求补充上下文。 |
+| `provider_ltm_settings.group_message_max_cnt` | `1000` | 每个群在内存里暂存的消息上限，包括触发请求的当前消息。 |
+| `provider_ltm_settings.group_message_history_enable` | `false` | 记录群消息，并为本群的内置 Agent 提供历史查询工具。 |
+| `provider_ltm_settings.group_message_history_max_cnt` | `700` | 每群最多保存的平台消息条数，用户发言和模型回复各占一条。 |
 
 调度器的核心白话伪代码：
 
 ```text
-execute(event, 阶段下标):
+_process_stages(event, 阶段下标):
 
     从阶段下标开始遍历各阶段：
         如果消息已停止：return
@@ -185,7 +172,7 @@ execute(event, 阶段下标):
             用 aclosing 管理它
             每取得一次产出：
                 如果消息已停止：return
-                await execute(event, 下一个阶段)
+                await _process_stages(event, 下一个阶段)
                 如果下游让消息停止了：return
         否则：
             await operation
@@ -196,7 +183,7 @@ execute(event, 阶段下标):
 
 ```text
 执行到下标 6 时，async for 收到一次产出
-    → await execute(event, 7)：装饰
+    → await _process_stages(event, 7)：装饰
         → 同一个循环继续到下标 8：发送
     ← 返回
     → 再向当前 ProcessStage 生成器索取下一次产出
@@ -206,10 +193,10 @@ execute(event, 阶段下标):
 
 普通协程阶段和生成器阶段的 `return`，对调度器的影响也不同：
 
-- WakingCheck 是普通协程：它 `return` 后，只要没有设置 `stopped`，调度器仍会执行下一阶段。所以过滤异常时可以先写入 `filter_error` 并返回，再由 ProcessStage 发送提示。
+- `WakingCheckStage` 是普通协程。正常返回后调度器继续下一阶段。参数解析报错时，它会直接发送提示并调用 `stop_event()`。
 - ProcessStage 是异步生成器：它 `return` 后，调度器的 `async for` 结束，外层的 `for` 继续访问后续阶段。如果结果已清理，装饰和发送会立即返回。
 
-普通消息「你好」会匹配 `Main.handle_empty_mention`。它在看到普通文本时直接返回，插件适配层补一个空 `yield`。随后默认 Agent 产出实际回复。最后，`ProcessStage` 耗尽，调度器再次进入尾部阶段。因此装饰和发送会各进入三次，只有第二次有待发送结果。
+私聊消息「你好」会匹配 `Main.handle_empty_mention`。它在看到普通文本时直接返回，插件适配层补一个空 `yield`。随后默认 Agent 产出实际回复。最后，`ProcessStage` 耗尽，调度器再次进入尾部阶段。因此装饰和发送会各进入三次，只有第二次有待发送结果。
 
 ## 6. 唤醒检查：找到谁可以处理
 
@@ -218,7 +205,7 @@ execute(event, 阶段下标):
 ```text
 去除消息首尾空白，准备空的处理器列表和参数映射
 
-如果消息为空：
+如果只有空白文本，也没有图片、提及等其他消息段：
     stop_event()
     return
 
@@ -235,18 +222,17 @@ execute(event, 阶段下标):
         权限条件要求提示错误时，转为异常
 
     如果过滤器或参数解析抛出普通异常：
-        写入 filter_error
-        清理临时参数
-        return，交给 ProcessStage 发送提示
+        清理临时参数，直接发送错误提示
+        stop_event() 并返回
 
     如果存在过滤条件，而且全部通过：
         加入 activated_handlers
-        按 handler_full_name 保存这个方法的参数字典
+        仅当过滤器写入 parsed_params 时，按 handler_full_name 保存参数字典
 
 最后将已匹配处理器和参数映射写入 event.extras
 ```
 
-这里收集所有通过的处理器，不是在首次匹配后立即退出。某个处理器的过滤异常则会提前结束这一阶段，后续通过错误提示分支处理消息。
+此处收集所有通过的处理器。过滤异常会提前结束唤醒检查，跳过后面的处理器及默认模型请求。
 
 命令参数由 `CommandFilter.filter()` 在此时解析。参数分别存入：
 
@@ -267,63 +253,55 @@ event.extras["handlers_parsed_params"]
     → 收集当前组、父组、祖先组的过滤条件
     → 逐个检查
         → 条件不通过：不生成本组帮助
-        → 需要提示的权限错误：写入 filter_error
-        → 全部通过：列出直接子节点及别名路径，写入 filter_error
+        → 需要提示的权限错误：发送提示，停止事件
+        → 全部通过：发送子命令及别名列表，停止事件
     → 结束组查找
 ```
 
 这里的 `for ... else` 表示：过滤循环没有通过 `break` 提前结束，才进入 `else` 生成帮助；条件列表为空时也进入 `else`。
 
-帮助文本复用了 `filter_error` 字段，并不代表帮助本身是错误。组函数体不作为命令业务函数执行；这里也不会逐个筛选子命令的执行权限。
+帮助通过 `event.send()` 直接发送，组函数体不作为命令业务函数执行。
 
 ## 7. ProcessStage：决定走哪一条路
 
-下面的图表示分支选择；“执行插件”这个节点内部可以经历多次产出、模型调用和发送。
+先执行已激活的插件，再判断是否需要默认聊天。
 
 ```mermaid
 flowchart TD
-    A["进入 ProcessStage"] --> B{"存在 filter_error？"}
-    B -->|是| C["准备提示，yield 给下游发送"]
-    C --> D["finally 清理并停止，return"]
-    B -->|否| E{"存在匹配的处理器？"}
-    E -->|是| F["StarRequest 驱动处理器，逐项处理产出"]
-    F --> G{"stopped 或 plugin_handled？"}
-    G -->|是| H["return，跳过默认兜底"]
-    G -->|否| I{"消息以斜杠开头？"}
-    E -->|否| I
-    I -->|是| J["准备未知命令提示，yield 后 return"]
-    I -->|否| K["原文包装为 ProviderRequest"]
-    K --> L["驱动 Agent，转发其 yield 给下游"]
+    A[ProcessStage] --> B{还有插件产出吗}
+    B -->|有| C{是 ProviderRequest 吗}
+    C -->|是| D[AgentRequestSubStage 处理显式请求]
+    C -->|否| E[向调度器交出一次执行机会]
+    D --> E
+    E --> F{事件已停止吗}
+    F -->|是| G[结束]
+    F -->|否| B
+    B -->|没有| H{已唤醒且未停止、未发送、未禁用默认回复}
+    H -->|是| I[AgentRequestSubStage 处理普通消息]
+    H -->|否| G
 ```
 
-### 7.1 最高优先处理：错误或组帮助
+- 插件交出 `ProviderRequest` 后，`ProcessStage` 将它放入 `event.extras["provider_request"]`。即使插件先前已经发送过进度提示，显式请求仍可执行。每次 Agent 产出都可以触发下游，显式请求没有产出时也交出一次空信号。
+- 插件交出普通回复或空信号时，`ProcessStage` 直接 `yield`。实际发送成功后，`event._has_send_oper` 为真。
+- 默认聊天要求 `is_at_or_wake_command` 为真、事件未停止、尚未发送且 `call_llm` 为假。没有命中命令的私聊文本（包括 `/missing`）也可能请求模型。普通聊天的请求由 `MainAgentSession._prepare_turn()` 构造。
 
-如果 `filter_error` 有内容：
+### 群聊数据流
 
-1. 创建对应的纯文本结果，存入 `event.result`。
-2. `yield`，由调度器执行装饰和发送。
-3. 恢复或关闭生成器时，在 `finally` 中清理结果并调用 `stop_event()`。
-4. 结束当前 `ProcessStage`，不执行插件业务或默认模型聊天。
+在 WebUI [模拟群聊](README.md#模拟群聊)，对照 [内置 Main](astrbot_mini/builtin_stars/astrbot/main.py)。三个 Hook 在私聊中也会被调度，只有满足条件时才执行群聊操作。群消息还会匹配两个专门的入站监听器。
 
-### 7.2 插件处理分支
+| 时机 | 观察位置 | 数据流 |
+| --- | --- | --- |
+| T1 唤醒检查 | `WakingCheckStage.process` | 普通监听器只进入 `activated_handlers`。命令还会写入 `handlers_parsed_params`，即使无参数的 `/sid` 也有一项空字典。 |
+| T1 插件处理 | `Main.handle_empty_mention` → `Main.persist_group_message` → `Main.on_message` | 先检查空提及，再按配置存档入站消息。开启群聊上下文时，跳过匹配的命令，缓存普通群发言。 |
+| T1 决定是否发起模型请求 | `ProcessStage.process` | 群成员可直接用命令。普通发言需要提及机器人、提及全体或引用机器人消息，才触发默认问答。 |
+| T2 请求前 | `Main.decorate_llm_req` → [GroupChatContext.on_req_llm](astrbot_mini/builtin_stars/astrbot/group_chat_context.py) | 按当前消息 ID 找到分界点。此前的发言拼成文本块，追加到 `extra_user_content_parts`。当前问题只出现一次。移走已消费的记录，保留之后的发言。 |
+| T3 模型响应后 | `Main.persist_llm_response` | 开启存档时保存最终答复原文。工具调用中间文本、展示前缀、普通命令的回复不会写成模型答复。 |
+| T2 回合完成 | `NativeAgentSession._finish_turn` | [ConversationManager](astrbot_mini/core/conversation_mgr.py) 保存本轮协议消息，已附加的群聊文本块随 user 消息留在模型对话里，后续无需再次从缓存注入。 |
+| T1 成功发送后 | `Main.after_message_sent` | `/reset` 先清空当前模型对话并设置 `_clean_group_context_session`。发出确认后，Hook 清理该群待注入的发言。 |
 
-如果存在 `activated_handlers`，就消费 `StarRequestSubStage.process(event)`：
+[平台历史管理器](astrbot_mini/core/platform_message_history_mgr.py) 按平台和 UMO 持久化记录，独立于上述两份内存数据。[get_group_message_history](astrbot_mini/core/tools/message_tools.py) 由内置 Agent 为开启存档的本群临时添加。工具从事件取群身份，以当前入站记录 ID 为查询上界，支持 `keyword`、`sender`、`limit` 和 `before_id`。模型收到的只有本次查询结果。存档的清理周期与 `/reset` 无关。
 
-| 子阶段产出 | ProcessStage 的动作 |
-| --- | --- |
-| `ProviderRequest` | 写入 `provider_request`，驱动 Agent，将 Agent 的产出逐次转发给调度器 |
-| `None` | 自己再 `yield` 一次，让下游检查并发送当前 `event.result` |
-
-所有插件产出处理完后，如果事件已停止，或 `plugin_handled=True`，就 `return`。
-
-### 7.3 默认兜底
-
-前面没有结束当前生成器时：
-
-- 消息以 `/` 开头：准备“未知命令”提示，`yield` 后 `return`，不进入模型历史。
-- 普通文本：创建 `ProviderRequest(prompt=event.message_str)`，通过同一个 Agent 子阶段处理。
-
-这里的“未知命令”分支也包括“匹配到一个命令方法，但该方法没有准备回复或模型请求”的情况。
+Mini 的 Web 适配器用 `web` 模拟群平台，原版 `webchat` 的存档排除条件仍然保留。这个实验覆盖群聊上下文和存档，暂不模拟概率主动回复或自动图片描述。
 
 ## 8. StarRequest：插件每产出一次，框架做什么
 
@@ -335,13 +313,13 @@ output = metadata.handler(event, **parameters)
 
 ### 8.1 异步生成器式插件
 
-`async for result in output` 每次取到一个产出后：
+`call_handler()` 调用绑定方法，转交每次产出。`StarRequestSubStage` 用 `async for result in outputs` 逐条处理。
 
 | 插件产出 | StarRequest 做什么 | 向 ProcessStage 产出 |
 | --- | --- | --- |
-| `MessageEventResult` | 标记已处理；把结果保存到 `event.result` | `None` |
-| `ProviderRequest` | 标记已处理；清理旧回复 | 原请求对象 |
-| `None` | 如果插件已设置 `event.result`，标记已处理 | `None` |
+| `MessageEventResult` | 把结果保存到 `event.result` | `None` |
+| `ProviderRequest` | 清理待发送的旧回复 | 原请求对象 |
+| `None` | 保留插件此前设置的 `event.result` | `None` |
 | 其他对象 | 抛出类型错误，再进入本子阶段的插件异常处理 | 错误回复对应的控制信号 |
 
 每次恢复到本层 `yield` 后，会清理已消费的 `event.result`，再向插件索取下一项。因此旧结果不会因为下一次产出而重复发送。
@@ -354,9 +332,9 @@ output = metadata.handler(event, **parameters)
 await output
     → 若返回 MessageEventResult，存入 event.result
     → 若返回 None，允许插件已经通过 set_result() 准备结果
+    → 若返回 ProviderRequest，由 call_handler 转交请求，此时插件协程已返回
     → 返回其他非 None 对象，按类型错误处理
-    → 当前有结果时标记 plugin_handled
-    → yield None，给下游一次执行机会
+    → 若没有模型请求，yield None 给下游一次执行机会
 ```
 
 例如 `/sid` 使用 `event.set_result()`；`annotate()` 只写入扩展数据，不准备回复。
@@ -365,13 +343,13 @@ await output
 
 当前处理器结束后，继续下一个匹配处理器，除非 `event.is_stopped()` 为真。
 
-插件调用或读取插件产出时发生普通异常，会记录日志、准备插件失败提示并标记已处理，之后其他处理器仍可能继续。取消不属于这里捕获的普通异常。
+插件调用或读取产出发生普通异常时，记录日志。若消息已经唤醒且未停止，先给一次发送失败提示的机会，随后停止事件。取消会继续向外传播。
 
 ## 9. yield 在哪一层携带数据
 
 | 产出者 | 产出类型 | 直接消费者 |
 | --- | --- | --- |
-| 生成器式插件方法 | `MessageEventResult / ProviderRequest / None` | StarRequest |
+| 插件方法 | `MessageEventResult / ProviderRequest / None` | call_handler → StarRequest |
 | StarRequest | `ProviderRequest / None` | ProcessStage |
 | AgentRequest | `None` | ProcessStage |
 | ProcessStage | `None` | Scheduler |
@@ -419,26 +397,26 @@ sequenceDiagram
 ### 10.1 AgentRequest 与内置 Agent 的顺序
 
 ```text
-读取 event.extras["provider_request"]
-    → 确认它是 ProviderRequest
-    → InternalAgentSubStage 创建 MainAgentSession
-    → AgentSession.run_turn 启动回合响应流
+插件请求已挂在事件上，普通消息此时允许没有 provider_request
+    → InternalAgentSubStage 调用 AstrAgentRuntime.open_session，按 UMO 获取主会话
+    → await AgentSession.run_turn() 调度回合任务并返回 AgentTurn
       └─ 回合任务 NativeAgentSession.execute_turn
          → MainAgentSession._prepare_turn 加载历史，运行 OnLLMRequestEvent，构造本轮消息
-         → step_until_done 逐轮推进 step
+         → execute_native_loop 调用 step_until_done，逐轮推进 step
            └─ 单步任务 ToolLoopAgentRunner._native_step
               → _recorded_responses 请求 Provider
-              → 中间响应交给流水线，等待确认后才执行本轮工具
-              → 最终响应触发 OnLLMResponseEvent，保存历史
-         → NativeAgentSession._finish_turn 返回最终响应
-    → 将最终回复或错误回复写入 event.result
-    → yield None，交给外层装饰和发送
+              → 有中间正文时发布 MessageCompleted，T2 将它写入回合日志后可继续执行工具
+              → 最终响应触发 OnLLMResponseEvent，更新本轮 assistant 消息
+         → NativeAgentSession._finish_turn 提交完整历史
+    → T1 的 present_turn 独立读取日志，每收到一条可见正文就生成一条消息链
+    → 写入 event.result 并 yield，调度器执行装饰和发送，再回来取下一条
+    → 读到 TurnFinished 后结束展示，T1 调用 turn.result() 检查回合状态
     → 恢复或关闭后，finally 清理 result 和 provider_request
 ```
 
-单步任务在执行插件工具期间绑定 `current_event`。消息任务持有该 UMO 的会话锁，直到本轮连同下游阶段一起结束。流水线停止或取消时，消息任务回收回合任务，回合任务再负责回收正在运行的单步任务。
+[AgentEventStream](astrbot_mini/core/agent/event_stream.py) 让 T3 等待 T2 消费当前事件。T2 调用 `turn.emit()` 写入日志即可继续，T1 按自己的速度消费。因此平台仍在发送中间正文时，工具可以已经执行。提前退出时，T1 回收回合任务，T2 回收正在运行的单步任务。
 
-历史在装饰、发送前保存。因此发送失败不等于本轮历史从未保存；结果装饰一般只修改展示内容，不改已经保存的历史。
+会话锁覆盖 T2 中的回合执行，历史提交与 T1 的平台发送分别进行。展示前缀只影响发送结果。
 
 ### 10.2 Runner 的工具循环
 
@@ -447,7 +425,7 @@ sequenceDiagram
 
 在 max_steps 限制内，逐轮执行：
     请求一次 Provider
-    将模型的 assistant 消息加入本轮工作历史，再 yield 本轮 LLMResponse
+    将 assistant 消息追加到本轮历史，向上层交出请求、工具或完整消息事件
 
     如果没有 tool_calls：
         结束迭代
@@ -462,10 +440,10 @@ sequenceDiagram
     继续请求 Provider，让模型读取工具结果
 
 达到次数上限：
-    添加次数上限提示，yield 对应 LLMResponse
+    禁用工具，再请求模型总结已有结果
 ```
 
-`max_steps` 统计模型请求次数，包含读取工具结果后生成最终答复的请求，不是工具执行次数。一次模型响应也可能要求执行多个工具。
+`max_agent_steps` 限制允许使用工具的请求轮数。一轮可以包含多个工具调用。若最后一轮仍调用工具，最多再发起一次禁用工具的总结请求。
 
 只需要最终 `LLMResponse` 的调用方仍可以使用 `await Runner.run()`。
 
@@ -474,20 +452,11 @@ sequenceDiagram
 ### 10.3 ContextVar 只恢复绑定，不回滚对象
 
 ```python
-token = current_event.set(event)
-try:
-    response = await runner.run(messages, max_steps=...)
-finally:
-    current_event.reset(token)
+with registry.event_context(event):
+    await self._process_stages(event, from_stage)
 ```
 
-这是简化的调用示意。当前任务内的插件工具通过 `current_event.get()` 找到当前消息，再由 Runner 注入工具参数。
-
-同一任务中，工具拿到的事件与外层 `event` 是同一个对象；修改自定义 `event.extras` 会保留。`reset(token)` 恢复上下文变量之前的绑定，不撤销对象内容。恢复发生在整轮 Runner 结束后，不是每执行一个工具就恢复。
-
-`ContextVar` 的入口虽然定义在模块全局，但绑定按执行上下文隔离；不同消息任务设置各自的事件，不会像普通共享全局变量那样互相覆盖。新建任务会继承创建时的上下文，变量不会自动深拷贝事件对象。
-
-显式给 Runner 增加 `event` 参数也可以实现事件传递；当前实现选择上下文变量来保留现有 Runner 接口。
+`PipelineScheduler.execute()` 进入上下文时绑定 `current_event`，退出时用 `reset(token)` 恢复原绑定。T2 和 T3 创建时继承当前上下文，插件工具能读到同一个事件。重置绑定不会撤销工具对 `event.extras` 的修改。
 
 ## 11. 装饰、发送，再恢复插件
 
@@ -517,12 +486,12 @@ RespondStage
 匹配 sid，保存处理器
     → StarRequest await sid(event)
     → sid 调用 event.set_result(...)
-    → StarRequest 标记 plugin_handled，yield None
+    → StarRequest 保留 result，yield None
     → ProcessStage yield None
     → Scheduler 执行装饰、发送
     → 恢复 StarRequest，清理结果
     → 全部处理器结束
-    → ProcessStage 因 plugin_handled=True 而 return
+    → ProcessStage 因 _has_send_oper=True 而 return
 ```
 
 ### 12.2 /helloworld：一个插件连续产出三条回复
@@ -558,7 +527,7 @@ RespondStage
 8. ProcessStage 驱动 Agent：
        请求前钩子 → Runner → 模型/工具循环 → 响应后钩子。
        AdditionPlugin 的响应钩子把最终响应放进 add.response。
-9. Agent 保存历史和模型回复，yield None。
+9. T2 写入最终回复并提交历史。T1 读取回复并 yield None。
 10. ProcessStage yield None，调度器装饰、发送模型回复。
 11. 返回后先恢复 Agent，其 finally 清理请求和结果。
 12. Agent 迭代结束后，ProcessStage 才向 StarRequest 索取下一项。
@@ -567,7 +536,7 @@ RespondStage
 15. 插件 finally 清理 add.pending、add.response。
 16. 插件校验答案，yield 最终校验回复。
 17. 再执行一次装饰与发送，随后插件迭代结束。
-18. plugin_handled=True，跳过未知命令或默认聊天兜底。
+18. 已经发送过回复，跳过默认聊天。
 ```
 
 这是未被停止、取消或异常中断时的正常顺序。响应钩子停止事件时，不会继续保存本轮历史、发送模型答案或恢复插件后面的普通校验代码；已进入的 `finally` 清理仍会执行。
@@ -579,9 +548,9 @@ RespondStage
 ```text
 正则、私聊类型、HasBody 条件都通过
     → annotate（priority=100）先执行，只写入发送者标注
-    → 此时仅靠标注不会设置 plugin_handled
+    → 只写标注时，_has_send_oper 仍为 False
     → reply（默认 priority=0）读取同一事件中的标注
-    → yield 回复，设置 plugin_handled 并发送
+    → yield 回复，发送后 _has_send_oper 为 True
     → reply 从 yield 后恢复，调用 stop_event()
     → 后续处理器和默认兜底不再继续
 ```
@@ -593,11 +562,11 @@ RespondStage
 | 输入或情况 | 主要路径 |
 | --- | --- |
 | 普通文本，没有插件接管回复 | ProcessStage 默认 Agent 分支 |
-| `/missing`，没有处理器准备结果 | 未知命令提示；不请求模型 |
+| `/missing`，私聊且没有处理器准备结果 | 默认模型请求 |
 | 全空白消息 | WakingCheck 停止；无回复，但任务仍会完成 |
-| `/add` 或 `/add 1` | 命令参数解析失败；filter_error 提示分支 |
+| `/add` 或 `/add 1` | 唤醒阶段直接发送参数错误提示并停止 |
 | `/add 1 2 3`、非数字参数 | /add 自身产出用法提示；不调用 Agent |
-| 无权限执行管理员命令 | 需要提示时进入 filter_error 分支 |
+| 无权限执行管理员命令 | 需要提示时由唤醒阶段直接发送并停止 |
 | `/lab`、`/lab settings` | 组条件通过后，生成直接子节点帮助 |
 | 普通过滤条件返回 False | 跳过当前处理器，不等于整条消息停止 |
 | 插件仅创建结果对象，没有 yield、set_result 或有效返回 | 框架尚未收到回复；可能继续默认兜底 |
@@ -609,15 +578,13 @@ RespondStage
 | 状态 | 含义 | 谁设置或清理 |
 | --- | --- | --- |
 | `event.result` | 当前这一次准备发送的回复 | 插件/Agent 设置；子阶段消费后清理 |
-| `plugin_handled` | 本条消息已有插件准备回复、模型请求或插件失败提示 | StarRequest 设置；ProcessStage 决定是否跳过默认兜底 |
+| `event._has_send_oper` | 本条事件已经执行过发送 | 平台发送后设置，ProcessStage 用它判断是否还要默认回复 |
 | `event.stopped` | 请求停止本条消息继续传播 | `stop_event()` 设置；阶段、调度器和钩子分发检查 |
 | `event.completed` | 整条消息任务已经结束 | EventBus 的任务完成回调设置 |
 
 补充说明：
 
-- `plugin_handled=True` 不是“某个插件被调用过”，也不是“回复已经成功发送”。
-- 它不会直接停止其他匹配处理器，也不会禁止插件继续显式请求模型。
-- `event.result` 可以在发送后清空，但 `plugin_handled` 仍记录本条消息此前已有插件处理。
+- 清理 `event.result` 后，`_has_send_oper` 仍记录已发送。其他匹配处理器和插件的显式请求仍可继续。
 - `stop_event()` 只设置停止标志，不会自己发送结果，也不立即设置 `completed`。
 - 完成通知覆盖成功、失败和取消；`completed` 不是“成功回复”的证明。
 
@@ -630,7 +597,7 @@ RespondStage
 | `AdapterMessageEvent` | WakingCheck 筛选，StarRequest 调用并驱动 | `event` 加各方法解析后的参数 |
 | `OnAstrBotLoadedEvent` | Core 初始化末尾调用 `call_event` | 无额外参数 |
 | `OnLLMRequestEvent` | AgentRequest 准备上下文后、运行 Runner 前 | `event, request` |
-| `OnLLMResponseEvent` | Runner 正常返回后、保存历史和展示前 | `event, response` |
+| `OnLLMResponseEvent` | 最终响应生成后、保存历史和展示前 | `event, response` |
 | `OnDecoratingResultEvent` | ResultDecorate 的结果装饰前 | `event` |
 | `OnAfterMessageSentEvent` | Respond 的 `send` 成功返回后 | `event` |
 
@@ -679,11 +646,11 @@ async with aclosing(generator) as output:
 
 | 异常来源 | 当前代码的主要处理 |
 | --- | --- |
-| 命令参数解析、过滤条件 | WakingCheck 写入 filter_error，后续提示并停止 |
+| 命令参数解析、过滤条件 | WakingCheck 直接发送提示并停止 |
 | 插件调用或产出中的普通异常 | StarRequest 记录日志并准备插件失败回复 |
 | `call_event` 中某个钩子的普通异常 | 记录日志，继续后续钩子，除非停止标志使其结束 |
 | 单个工具未知、参数错误或普通异常 | Runner 生成 tool 错误结果交给模型，循环可继续 |
-| 本地 Runner 抛出的 RuntimeError | InternalAgentSubStage 准备错误回复，保留已保存的会话历史 |
+| 本地 Runner 抛出的 RuntimeError | 会话发布失败的 TurnFinished，present_turn 展示错误。先前的会话历史保留 |
 | 未被上述层捕获的消息处理异常 | 到达 EventBus，记录到 event.error |
 | 取消 | 向外传播，触发已进入的 finally 与生成器关闭 |
 
@@ -716,7 +683,7 @@ async with aclosing(generator) as output:
 4. Scheduler 此时处于哪个阶段下标？下一次递归从哪里开始？
 5. 下游结束后，哪个 `async for` 先继续，哪个生成器才得到下一次执行机会？
 6. 当前 `return` 或 `break` 退出哪一层？其他层是否会继续？
-7. 是否设置了 `plugin_handled` 或 `stopped`？两者各在哪个检查点起作用？
+7. `_has_send_oper` 和 `stopped` 分别在哪些检查点起作用？
 8. 如果这时停止或取消，哪些已进入的 `finally` 和 `aclosing` 负责收尾？
 
 可从 `/add 12 30` 开始打断点，依次停在插件的三个 `yield`、StarRequest 的 `yield None / yield result`、ProcessStage 的 `yield`，以及 Scheduler 的递归调用处，观察同一个 `event` 的状态如何随暂停和恢复变化。

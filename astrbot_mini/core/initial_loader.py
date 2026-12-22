@@ -25,7 +25,6 @@ class InitialLoader:
 
     async def start(
         self,
-        demo: bool = False,  # 这个是运行的时候才需要的参数， 另外的下面三个是初始化时候就需要的
         provider_name: str = "deepseek",
         platform_name: str = "terminal",
         web_port: int = 6190,
@@ -33,14 +32,15 @@ class InitialLoader:
         """初始化并运行 Mini，始终尝试回收已创建的资源。
 
         Args:
-            demo: 是否使用脚本输入演示，而不是读取键盘。
-            provider_name: 本次选择的模型服务，支持 deepseek 或 mock。
-            platform_name: Input adapter to run: terminal or web.
-            web_port: Local HTTP port for the web adapter.
+            provider_name: 模型服务名称。正常启动使用 DeepSeek，测试可注入替身。
+            platform_name: 本次启动的终端或网页适配器。
+            web_port: 网页适配器监听的本地 HTTP 端口。
 
         Raises:
-            ValueError: The core JSON configuration cannot be read or is invalid.
+            ValueError: 流水线配置文件读取失败，或格式和参数有误。
         """
+        # 【第四次调整】从独立数据目录加载运行规则。缺少文件时使用默认值，
+        # 文件存在时检查是否为 JSON 对象、是否只包含支持的字段，再交给 AstrBotConfig 校验。
         config_path = get_astrbot_data_path() / "cmd_config.json"
         try:
             try:
@@ -57,6 +57,7 @@ class InitialLoader:
                 "rate_limit_seconds",
                 "rate_limit_strategy",
                 "agent_runner_type",
+                "provider_ltm_settings",
             }
             if unknown_keys:
                 raise ValueError(
@@ -76,7 +77,7 @@ class InitialLoader:
         try:
             # 配置先交给生命周期装配组件。await 等待初始化完成，避免终端提前接收到消息。
             await lifecycle.initialize(config)
-            await lifecycle.start(demo=demo)
+            await lifecycle.start()
         finally:
             # 【第二阶段调整】初始化中途失败也会进入 finally，由 stop 检查哪些资源已经创建。
             # 插件清理即使出错，也应继续尝试关闭 Provider；具体顺序统一在生命周期中定义。

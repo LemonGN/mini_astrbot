@@ -1,1 +1,1 @@
-"""Plugin invocation and Agent requests used by ProcessStage."""
+"""提供处理阶段调用插件和分派 Agent 请求所用的子阶段。"""

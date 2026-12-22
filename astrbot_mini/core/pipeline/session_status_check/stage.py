@@ -1,5 +1,6 @@
-"""检查当前会话是否允许处理消息。"""
+"""【第四次调整】 处理禁用名单"""
 
+# 处理禁用名单
 import logging
 
 from ...platform.astr_message_event import AstrMessageEvent

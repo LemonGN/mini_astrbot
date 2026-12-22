@@ -2,7 +2,6 @@
 
 【第二阶段调整】移除固定的 calculate schema，改为序列化调用方传入的 FunctionTool。
 真实请求、错误归一化、多工具响应和思考字段续传在第一阶段就存在；这里不执行本地工具。
-建议先读 Mock，再看本文件如何把同一个 Provider 接口接到真实 API。
 """
 
 import json
@@ -61,14 +60,39 @@ class DeepSeekProvider(Provider):
         Raises:
             RuntimeError: 网络或 API 请求失败，或响应缺失、截断、为空、工具格式无效。
         """
+        # 【第四次调整】在调用 SDK 前把 Message 转回协议字典，已有字典照原格式传入。
         history = [
             item.to_dict() if isinstance(item, Message) else item for item in messages
         ]
-        # Prepend the provider's system prompt for this SDK request only.
+        image_urls = [
+            url
+            for item in history
+            if isinstance(item.get("content"), list)
+            for part in item["content"]
+            if isinstance(part, dict)
+            and part.get("type") == "image_url"
+            and isinstance(image := part.get("image_url"), dict)
+            and isinstance(url := image.get("url"), str)
+        ]
+        if image_urls and self.config.deepseek_model not in (
+            "deepseek-flash",
+            "deepseek-v4-flash-vision-exp",
+        ):
+            raise RuntimeError("图片聊天需要将 DEEPSEEK_MODEL 设置为 deepseek-flash。")
+        # 给 48 MiB 请求体上限预留正文、工具定义和 JSON 编码空间。
+        if (
+            sum(len(url) for url in image_urls if url.startswith("data:"))
+            > 45 * 1024**2
+        ):
+            raise RuntimeError("会话中的图片太多，请发送 /reset 清空历史后继续。")
+        # 在本次 SDK 请求最前面加入 Provider 的系统指令，会话消息仍保存在 history 中。
         request: dict[str, Any] = {
             "model": self.config.deepseek_model,
             "messages": [
-                {"role": "system", "content": self.config.system_prompt},   # ！！！！ 注意：  发消息时，是 prompt + Message ！！！！
+                {
+                    "role": "system",
+                    "content": self.config.system_prompt,
+                },  # ！！！！ 注意：  发消息时，是 prompt + Message ！！！！
                 *history,
             ],
             "stream": False,

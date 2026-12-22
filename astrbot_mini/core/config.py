@@ -1,9 +1,16 @@
-"""Runtime settings for Mini AstrBot."""
+"""Mini AstrBot 的运行配置、默认值和校验。"""
 
 # 教学版单独管理配置，不依赖父项目的配置系统。
 import os
 from dataclasses import dataclass, field
 from math import isfinite
+
+DEFAULT_LTM_SETTINGS = {
+    "group_icl_enable": False,
+    "group_message_max_cnt": 1000,
+    "group_message_history_enable": False,
+    "group_message_history_max_cnt": 700,
+}
 
 
 @dataclass
@@ -12,8 +19,8 @@ class AstrBotConfig:
 
     Attributes:
         bot_name: 发送前添加到回复中的名称，不会写入模型的历史回复。
-        max_agent_steps: 每次聊天最多请求模型的次数，工具执行本身不单独计步。
-        provider_name: 模型来源；入口会根据命令行参数选择 deepseek 或 mock。
+        max_agent_steps: 允许使用工具的轮数上限，用完后模型还可进行一次无工具总结。
+        provider_name: 模型来源。应用使用 DeepSeek，测试可指定替身。
         deepseek_api_key: 从环境变量读取的密钥，不包含在实例的 repr 输出中。
         deepseek_model: 从环境变量读取的模型名称，未设置时使用示例默认值。
         deepseek_base_url: 交给兼容 OpenAI 协议客户端的 API 基础地址。
@@ -27,7 +34,8 @@ class AstrBotConfig:
         rate_limit_count: 每个会话在窗口内可通过的消息数，零表示关闭。
         rate_limit_seconds: 滑动窗口的秒数。
         rate_limit_strategy: 超限后丢弃消息或等待名额。
-        agent_runner_type: 内置 Agent 或第三方 Agent 的离线演示。
+        agent_runner_type: 保留已有配置中的 local，使用内置 Agent。
+        provider_ltm_settings: Independent limits and switches for group context and history.
     """
 
     bot_name: str = "MiniAstrBot"
@@ -57,6 +65,7 @@ class AstrBotConfig:
             if item.strip()
         ]
     )
+    # 【第四次调整】运行规则由 InitialLoader 从 cmd_config.json 读取。文件缺失时使用这里的默认值。
     session_allowlist: list[str] = field(default_factory=list)
     disabled_sessions: list[str] = field(default_factory=list)
     blocked_keywords: list[str] = field(default_factory=list)
@@ -64,12 +73,13 @@ class AstrBotConfig:
     rate_limit_seconds: float = 10
     rate_limit_strategy: str = "discard"
     agent_runner_type: str = "local"
+    provider_ltm_settings: dict[str, bool | int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Validate the pipeline settings before startup.
+        """在启动前校验 JSON 配置转换得到的流水线参数。
 
         Raises:
-            ValueError: A pipeline setting has an invalid type or value.
+            ValueError: 会话或关键词列表、限流参数或 Agent 类型无效。
         """
         for name in ("session_allowlist", "disabled_sessions", "blocked_keywords"):
             items = getattr(self, name)
@@ -87,5 +97,21 @@ class AstrBotConfig:
             raise ValueError("rate_limit_seconds must be a finite positive number.")
         if self.rate_limit_strategy not in ("discard", "stall"):
             raise ValueError("rate_limit_strategy must be discard or stall.")
-        if self.agent_runner_type not in ("local", "third-party-demo"):
-            raise ValueError("agent_runner_type must be local or third-party-demo.")
+        if self.agent_runner_type != "local":
+            raise ValueError(
+                "Mini 仅支持内置 Agent，请将 agent_runner_type 设为 local。"
+            )
+        if not isinstance(self.provider_ltm_settings, dict):
+            raise ValueError("provider_ltm_settings must be an object.")
+        unknown = self.provider_ltm_settings.keys() - DEFAULT_LTM_SETTINGS.keys()
+        if unknown:
+            raise ValueError(
+                f"Unknown provider_ltm_settings: {', '.join(sorted(unknown))}."
+            )
+        self.provider_ltm_settings = DEFAULT_LTM_SETTINGS | self.provider_ltm_settings
+        for name, value in self.provider_ltm_settings.items():
+            if name.endswith("_enable"):
+                if type(value) is not bool:
+                    raise ValueError(f"{name} must be a boolean.")
+            elif type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")

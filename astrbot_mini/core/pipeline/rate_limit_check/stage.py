@@ -1,4 +1,4 @@
-"""按会话维护滑动时间窗口，支持丢弃或等待。"""
+"""【第四次调整】新增文件。按会话维护滑动时间窗口，支持丢弃或等待。"""
 
 import asyncio
 import logging
@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 @register_stage
 class RateLimitStage(Stage[None]):
-    """记录每个会话实际获准通过的消息时间。"""
+    """按会话限制滑动时间窗口内放行的消息数量。如果超流量的话会用 sleep 把event卡住"""
 
     def __init__(self) -> None:
         self.timestamps: dict[str, deque[float]] = {}

@@ -20,6 +20,9 @@
         <!-- 【第三次调整】新增页内导航，定位插件实验、会话、插件目录与时间线。 -->
         <nav class="section-nav" aria-label="页面导航">
           <a href="#learning-title">插件实验</a><a href="#sessions-title">会话</a><a href="#plugins-title">已加载插件</a><a href="#timeline-title">时间线</a>
+          {% for title, path in plugin_pages %}
+          <a href="{{ path }}" target="_blank" rel="noopener">{{ title }} ↗</a>
+          {% endfor %}
         </nav>
         <span class="connection" id="connection" role="status">正在连接…</span>
       </header>
@@ -72,10 +75,13 @@
         <section class="workspace" aria-labelledby="sessions-title">
           <div class="section-heading">
             <div><h2 id="sessions-title">会话窗口</h2><p>快捷命令可直接运行；手动输入也可在上一条结束前继续发送。</p></div>
-            <button class="button secondary" id="add-session" type="button">＋ 新建会话</button>
+            <div class="session-actions">
+              <button class="button secondary" id="add-session" type="button">＋ 新建私聊</button>
+              <button class="button secondary" id="add-group" type="button">＋ 新建群聊</button>
+            </div>
           </div>
           <div class="session-grid" id="sessions"></div>
-          <p class="workspace-note">会话历史保存在当前服务的内存中；多个浏览器标签页使用相同会话 ID 时，共享历史和处理顺序。<code>/reset</code> 可清空该会话历史。</p>
+          <p class="workspace-note">同一服务中，相同 UMO 的窗口共享上下文和处理顺序。<code>/reset</code> 清空当前模型对话和待注入的群聊内容。已开启的群消息存档会保留在本机，模型可以查询本群存档。</p>
         </section>
 
         <!-- 【第三次调整】新增已加载插件目录，前端依据真实注册快照生成内容。 -->

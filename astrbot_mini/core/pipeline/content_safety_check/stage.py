@@ -1,4 +1,4 @@
-"""用本地关键词规则拦截输入文本。"""
+"""【第四次调整】新增文件。用本地关键词规则拦截输入文本。"""
 
 import logging
 
@@ -22,7 +22,7 @@ class ContentSafetyCheckStage(Stage[None]):
         if not keywords:
             return
         # 用字面子串匹配演示审查边界，casefold 允许英文字母大小写不同。
-        text = event.message_str.casefold()
+        text = event.message_str.casefold()  # casefold 即 大小写归并/ 大小写折叠
         if any(keyword and keyword.casefold() in text for keyword in keywords):
             # 日志只记录拦截结果，避免在这一阶段再次输出被拦截的正文。
             logger.info("[content safety] Message matched a blocked keyword.")

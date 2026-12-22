@@ -110,6 +110,10 @@ h2 { font-size: 16px; font-weight: 650; margin: 0; }
 .catalog-tool strong { color: var(--green); }
 .catalog-tool p { margin-bottom: 0; }
 .session-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.workspace .section-heading, .session-actions, .group-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.group-controls { padding-bottom: 12px; gap: 12px; }
+.group-controls input { margin: 0; accent-color: var(--blue); }
+.group-controls small { color: var(--muted); margin-left: auto; font-size: 11px; }
 .session { background: var(--surface); border: 1px solid var(--line); border-radius: 13px; overflow: hidden; min-width: 0; }
 .session-header { display: flex; align-items: center; gap: 11px; padding: 17px 20px; border-bottom: 1px solid #edf0f5; }
 .session-avatar { background: #eaf0ff; color: var(--blue); width: 35px; height: 35px; display: grid; place-items: center; font-weight: 650; border-radius: 10px; }
@@ -128,6 +132,11 @@ h2 { font-size: 16px; font-weight: 650; margin: 0; }
 .request-status.done { color: var(--green); }
 .request-status.failed { color: #c64d4d; }
 .bot-message { margin: 8px 20px 0 0; background: #f5f7fa; padding: 10px 13px; border-radius: 2px 11px 11px 11px; font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-image { display: block; max-width: 100%; max-height: 220px; width: auto; height: auto; margin-top: 6px; border-radius: 6px; object-fit: contain; }
+.attachment:not([hidden]) { display: flex; align-items: center; gap: 8px; padding-bottom: 6px; font-size: 12px; }
+.attachment span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-error { margin: 0; color: #a33d3d; font-size: 12px; }
+.attachment-error:not(:empty) { padding-bottom: 6px; }
 .composer { padding: 0 16px 14px; }
 .shortcuts { display: flex; gap: 6px; padding-bottom: 10px; flex-wrap: wrap; }
 .shortcut { padding: 4px 9px; border: 1px solid #e6eaf2; border-radius: 5px; background: white; color: #7b88a0; font-size: 10px; font-family: Consolas, monospace; }

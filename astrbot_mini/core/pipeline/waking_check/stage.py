@@ -2,8 +2,9 @@
 
 import logging
 
-from ...message.components import Plain
+from ...message.components import At, AtAll, Plain, Reply
 from ...platform.astr_message_event import AstrMessageEvent
+from ...platform.message_type import MessageType
 from ...star.filter import CommandFilter, PermissionTypeFilter
 from ...star.star_handler import EventType
 from ..stage import Stage, register_stage
@@ -21,31 +22,47 @@ class WakingCheckStage(Stage[None]):
         【第四次调整】补充唤醒和处理器匹配伪代码：
             修剪输入 → 空消息停止 → 标记管理员
             逐个筛选入站处理器 → 先匹配命令路径，再检查其他过滤条件与权限
-                过滤或参数解析出错 → 保存错误给 ProcessStage → 返回
+                过滤或参数解析出错 → 直接发送错误并停止事件 → 返回
                 命中 → 记录处理器和这一个处理器解析出的参数
             将命中列表和参数表交给后续阶段
-            若输入恰好是指令组名 → 检查父组权限 → 保存子命令帮助
+            若输入恰好是指令组名 → 检查父组权限 → 发送子命令帮助
 
         Args:
             event: 输入事件，也用于向后续阶段交接各处理器的参数。
         """
-        event.message_obj.message_str = event.message_str.strip() # 裁剪
+        event.message_obj.message_str = event.message_str.strip()  # 裁剪
         event.set_extra("activated_handlers", [])
         # 【第三次调整】按处理器分别保存解析参数，避免命令参数被传给无关监听器。
         event.set_extra("handlers_parsed_params", {})
+        # 【第四次调整】没有正文时仍查看消息段。图片和提及等结构化消息应交给插件判断。
         if not event.message_str and all(
             isinstance(part, Plain) for part in event.get_messages()
         ):
             event.stop_event()
             return
         # 【第三次调整】根据服务端管理员配置分配角色，不接受消息正文自行声明权限。
-        if event.get_sender_id() in self.ctx.config.admins_id:  # 根据管理员配置，给AstrbotMessageEvent实例分配角色
+        if (
+            event.get_sender_id() in self.ctx.config.admins_id
+        ):  # 根据管理员配置，给AstrbotMessageEvent实例分配角色
             event.role = "admin"
+        # 群聊监听器可以匹配尚未唤醒机器人的消息。
+        bot_id = event.get_self_id()
+        event.is_at_or_wake_command = (
+            event.get_message_type() is not MessageType.GROUP_MESSAGE
+            or event.message_str.startswith("/")
+            or any(
+                isinstance(part, AtAll)
+                or (isinstance(part, At) and bot_id and str(part.qq) == bot_id)
+                or (
+                    isinstance(part, Reply) and bot_id and str(part.sender_id) == bot_id
+                )
+                for part in event.get_messages()
+            )
+        )
         activated = []  # 记录通过的StarHandlerMetaData
         parsed = {}
 
-
-        for metadata in ( # 接下来会库库操作 extras 字段
+        for metadata in (  # 接下来会库库操作 extras 字段
             self.ctx.plugin_manager.star_handlers
         ):  # handlers是根据优先级排好序的， 对每一个handler
             # 只对 @AdapterMessageEvent 的handler才进行参数匹配
@@ -68,8 +85,8 @@ class WakingCheckStage(Stage[None]):
             )
             try:
                 passed = bool(conditions)  # 初始化为 True
-                for condition in conditions:    # 对当前handler的每个Filter实例都调用filter方法， 传入event进行匹配判断
-                    if not condition.filter(    # Command Filter会解析参数，放到event上， 使用 event.get_extra("parsed_params") 可以拿到
+                for condition in conditions:  # 对当前handler的每个Filter实例都调用filter方法， 传入event进行匹配判断
+                    if not condition.filter(  # Command Filter会解析参数，放到event上， 使用 event.get_extra("parsed_params") 可以拿到
                         event, self.ctx.config
                     ):
                         # 有一个没通过就不通过了
@@ -84,21 +101,20 @@ class WakingCheckStage(Stage[None]):
                             )
                         break
             except Exception as exc:
-                # 由 ProcessStage 将错误交给常规的装饰和
-                # 发送阶段，同时跳过插件调用和默认模型请求。
                 logger.warning(
                     "[plugin] Filter %s failed: %s", metadata.handler_full_name, exc
                 )
-                # 【第三次调整】过滤或参数错误交给后续阶段统一回复，并阻止处理器和默认模型请求。
-                event.set_extra("filter_error", str(exc))
                 event.extras.pop("parsed_params", None)
+                await event.send(event.plain_result(str(exc)))
+                event.stop_event()
                 return
             if passed:  # 通过了
                 activated.append(metadata)
-                parsed[metadata.handler_full_name] = event.get_extra(
-                    "parsed_params",
-                    {},  # CommandFilter 的 filter会填写这个字段
-                )
+                # 无参命令会写入空字典，普通监听器不会写入参数。
+                if "parsed_params" in event.extras:
+                    parsed[metadata.handler_full_name] = event.get_extra(
+                        "parsed_params"
+                    )
             event.extras.pop(
                 "parsed_params", None
             )  # 解析的参数已经存好了， 清空这个字段， 解析下一个handler的
@@ -136,9 +152,11 @@ class WakingCheckStage(Stage[None]):
                             for child in group.children
                             for name in child.get_complete_command_names()
                         ]
-                        event.set_extra(
-                            "filter_error", "Subcommands: " + ", ".join(names)
+                        await event.send(
+                            event.plain_result("Subcommands: " + ", ".join(names))
                         )
-                except Exception as exc:
-                    event.set_extra("filter_error", str(exc))
+                        event.stop_event()
+                except ValueError as exc:
+                    await event.send(event.plain_result(str(exc)))
+                    event.stop_event()
                 break

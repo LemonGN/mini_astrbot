@@ -6,8 +6,7 @@
 # 【第三次调整】本轮仅整理中文说明；历史深拷贝与保存机制沿用原有实现。
 
 # 【第一阶段已有】历史的读、存都做深拷贝；【第二阶段调整】调用位置从 ProcessStage 迁入 AgentRequestSubStage。
-# 深拷贝保证本轮失败可以丢弃副本；并发读改写的顺序则由新增的 EventBus 会话锁保证。
-# EventBus 保证同一会话串行处理，同时允许不同会话的异步任务交错执行。
+# 同一会话的 Agent 回合持锁读取和提交历史。插件命令仍能在模型工作时执行。
 from copy import deepcopy
 from typing import Any
 
