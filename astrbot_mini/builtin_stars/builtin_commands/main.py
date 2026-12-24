@@ -54,6 +54,8 @@ class Main(Star):
             event.unified_msg_origin, exclude=event
         )
         self.context.conversation_manager.clear(event.unified_msg_origin)
+        if self.context.subagents is not None:
+            await self.context.subagents.close(event.unified_msg_origin)
         event.set_extra("_clean_group_context_session", True)
         event.set_result(event.plain_result("当前会话历史已清空。"))
 

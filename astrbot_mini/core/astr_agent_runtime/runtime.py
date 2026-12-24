@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .main_session import MainAgentSession
+from .subagents import SubAgentService
 
 if TYPE_CHECKING:
     from ..pipeline.context import PipelineContext
@@ -16,6 +17,7 @@ class AstrAgentRuntime:
     def __init__(self, ctx: PipelineContext) -> None:
         self.ctx = ctx
         self._sessions: dict[str, MainAgentSession] = {}
+        self.subagents = SubAgentService(ctx)
 
     async def open_session(self, umo: str) -> MainAgentSession:
         """查找或创建一个主会话。

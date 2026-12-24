@@ -1,5 +1,6 @@
 """为普通聊天和插件显式提交的请求准备本轮执行器。"""
 
+import asyncio
 import logging
 from copy import deepcopy
 
@@ -10,9 +11,11 @@ from ..agent.runtime import AgentTurn
 from ..message.components import Image
 from ..platform.message_type import MessageType
 from ..provider.entities import ProviderRequest
+from ..skills.skill_manager import build_read_skill_tool, build_skills_prompt
 from ..star.star_handler import EventType
 from ..tools.message_tools import GetGroupMessageHistoryTool
 from .session import MainAgentBuildResult, NativeAgentSession
+from .subagents import SUBAGENT_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,26 @@ class MainAgentSession(NativeAgentSession):
             request = deepcopy(request)
         if request.contexts is None:
             request.contexts = self.ctx.conversation_manager.get_history(self.umo)
+        # 先提供技能目录，模型只在用到某项技能时才调用工具读正文。
+        try:
+            skills = await asyncio.to_thread(
+                self.ctx.skill_manager.list_skills, active_only=True
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning("本轮无法加载技能目录：%s", exc)
+            skills = []
+        skills_prompt = build_skills_prompt(skills) if skills else ""
+        if skills_prompt:
+            request.system_prompt = "\n\n".join(
+                filter(None, (request.system_prompt, skills_prompt))
+            )
+        delegation_enabled = self.ctx.config.subagents["enabled"]
+        if delegation_enabled:
+            request.system_prompt += (
+                "\n\n可用 spawn_agent 将独立的文本任务交给后台子代理。"
+                "子代理只接收你传入的任务和背景，"
+                "请在 messages 中写清任务与材料。需要它的结果来回答用户时，调用 wait_agent。"
+            )
         event.set_extra("provider_request", request)
         event.record_stage("OnLLMRequestEvent")
         await self.ctx.plugin_manager.call_event(
@@ -84,6 +107,13 @@ class MainAgentSession(NativeAgentSession):
             and context.provider_ltm_settings["group_message_history_enable"]
         ):
             tools.append(GetGroupMessageHistoryTool(context))
+        if skills:
+            tools = [tool for tool in tools if tool.name != "read_skill"]
+            tools.append(build_read_skill_tool(skills))
+        if delegation_enabled:
+            tools = [tool for tool in tools if tool.name not in SUBAGENT_TOOL_NAMES]
+            service = self.ctx.agent_runtimes["astrbot"].subagents
+            tools.extend(service.build_tools(event, tools, skills_prompt))
         runner = ToolLoopAgentRunner(
             self.ctx.provider,
             plugin_tools=tools,

@@ -124,6 +124,35 @@ export DEEPSEEK_API_KEY="你的 DeepSeek API 密钥"
 
 模型对话保存在内存中，重启程序后清空。开启群消息存档后，平台消息另存到本机 SQLite 数据库。
 
+### 使用技能（Skill）
+
+把技能保存成 `data/skills/briefing/SKILL.md`。插件也可以随附 `data/plugins/<插件>/skills/<技能>/SKILL.md`。技能目录名是注册名，同名时本地技能优先。文件头写用途，正文写具体步骤，例如：
+
+```markdown
+---
+name: briefing
+description: 把一段文本整理成三条要点和一个待确认问题。
+---
+
+先提取文本中的事实，再按重要性排列三条要点。最后提出一个原文未说明的问题。
+```
+
+在 Mini 根目录运行下面的命令。启停状态保存在 `data/skills.json`，下一轮聊天会重新读取：
+
+```text
+python -m astrbot_mini.core.skills list
+python -m astrbot_mini.core.skills disable briefing
+python -m astrbot_mini.core.skills enable briefing
+```
+
+发「请用 briefing 技能整理这段文字……」可观察模型是否调用 `read_skill`。模型先看到技能名称和说明，匹配后再读取正文。`read_skill` 只允许按已启用的技能名读取 `SKILL.md`。 [技能管理器](astrbot_mini/core/skills/skill_manager.py)
+
+### 使用子代理
+
+在 `data/cmd_config.json` 里将 `subagents.enabled` 改为 `true` 后重启。`max_concurrent_agents` 控制同时执行的子代理数，`task_timeout` 是包含排队时间的超时秒数。可发送「请让一个子代理把下面这段文字归纳成三条，等它完成后告诉我结果」。
+
+主 Agent 可以调用 `spawn_agent` 启动后台任务，调用 `wait_agent` 等待结果，或用 `list_agents`、`get_agent_result` 查询。任务结束后，`send_message` 可以在同一个子会话追问，`cancel_agent` 可取消未完成的任务。子代理使用同一个配置的模型、有独立历史，接收主 Agent 明确传入的文本。子代理可以用计算器、已启用的技能，以及不依赖平台事件的工具。Mini 通过工具回收结果，由主 Agent 回复用户。`/reset` 会清理当前主会话的子代理，应用退出会回收全部后台任务。 [子代理会话](astrbot_mini/core/astr_agent_runtime/delegated_session.py) · [子代理服务](astrbot_mini/core/astr_agent_runtime/subagents.py)
+
 ## 3. 在网页收发图片
 
 1. 使用默认的内置 Agent（`agent_runner_type` 为 `local`）与 `deepseek-flash` 模型。若设置过其他模型，可在 CMD 中执行 `set "DEEPSEEK_MODEL=deepseek-flash"` 后重启。 [DeepSeek 图像理解文档](https://api-docs.deepseek.com/zh-cn/guides/vision/)

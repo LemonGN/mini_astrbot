@@ -58,6 +58,7 @@ class InitialLoader:
                 "rate_limit_strategy",
                 "agent_runner_type",
                 "provider_ltm_settings",
+                "subagents",
             }
             if unknown_keys:
                 raise ValueError(

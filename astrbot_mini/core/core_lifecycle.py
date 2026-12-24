@@ -107,6 +107,7 @@ class AstrBotCoreLifecycle:
             self.conversation_manager,
             self.provider_manager.get_provider(),
         )
+        self.subagents = context.agent_runtimes["astrbot"].subagents
         self.scheduler = PipelineScheduler(context)
         # 先完成阶段注册、实例化和 initialize，再允许事件进入流水线。
         await self.scheduler.initialize()
@@ -165,9 +166,14 @@ class AstrBotCoreLifecycle:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         logger.info("[shutdown] Event bus stopped.")
         try:
-            # initialize 可能尚未执行到插件或 Provider 的赋值，因此通过 getattr 兼容部分初始化。
-            if plugins := getattr(self, "plugin_manager", None):
-                await plugins.terminate()
+            try:
+                # 子代理可能还在后台调用模型，先回收它们，再关闭插件和模型客户端。
+                if subagents := getattr(self, "subagents", None):
+                    await subagents.close()
+            finally:
+                # 初始化中途出错时，插件可能还没有创建。
+                if plugins := getattr(self, "plugin_manager", None):
+                    await plugins.terminate()
         finally:
             # 嵌套 finally 保证插件销毁失败也不会跳过模型客户端的关闭。
             if manager := getattr(self, "provider_manager", None):

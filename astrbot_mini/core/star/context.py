@@ -5,11 +5,15 @@ Context 与 PipelineContext 没有继承关系，它只暴露插件需要的服�
 """
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from ..config import DEFAULT_LTM_SETTINGS
 from ..conversation_mgr import ConversationManager
 from ..platform_message_history_mgr import PlatformMessageHistoryManager
 from ..utils.active_event_registry import ActiveEventRegistry
+
+if TYPE_CHECKING:
+    from ..astr_agent_runtime.subagents import SubAgentService
 
 
 @dataclass
@@ -34,3 +38,4 @@ class Context:
     active_event_registry: ActiveEventRegistry = field(
         default_factory=ActiveEventRegistry
     )
+    subagents: "SubAgentService | None" = field(default=None, init=False, repr=False)

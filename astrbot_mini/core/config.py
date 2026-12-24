@@ -11,6 +11,11 @@ DEFAULT_LTM_SETTINGS = {
     "group_message_history_enable": False,
     "group_message_history_max_cnt": 700,
 }
+DEFAULT_SUBAGENT_SETTINGS = {
+    "enabled": False,
+    "max_concurrent_agents": 3,
+    "task_timeout": 600,
+}
 
 
 @dataclass
@@ -36,6 +41,7 @@ class AstrBotConfig:
         rate_limit_strategy: 超限后丢弃消息或等待名额。
         agent_runner_type: 保留已有配置中的 local，使用内置 Agent。
         provider_ltm_settings: Independent limits and switches for group context and history.
+        subagents: 子代理开关、并发数和任务超时秒数。
     """
 
     bot_name: str = "MiniAstrBot"
@@ -74,6 +80,7 @@ class AstrBotConfig:
     rate_limit_strategy: str = "discard"
     agent_runner_type: str = "local"
     provider_ltm_settings: dict[str, bool | int] = field(default_factory=dict)
+    subagents: dict[str, bool | int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """在启动前校验 JSON 配置转换得到的流水线参数。
@@ -115,3 +122,14 @@ class AstrBotConfig:
                     raise ValueError(f"{name} must be a boolean.")
             elif type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer.")
+        if not isinstance(self.subagents, dict):
+            raise ValueError("subagents 必须是 JSON 对象。")
+        if unknown := self.subagents.keys() - DEFAULT_SUBAGENT_SETTINGS.keys():
+            raise ValueError(f"未知的子代理设置：{', '.join(sorted(unknown))}。")
+        self.subagents = DEFAULT_SUBAGENT_SETTINGS | self.subagents
+        if type(self.subagents["enabled"]) is not bool:
+            raise ValueError("subagents.enabled 必须是布尔值。")
+        for name in ("max_concurrent_agents", "task_timeout"):
+            value = self.subagents[name]
+            if type(value) is not int or value < 1:
+                raise ValueError(f"subagents.{name} 必须是正整数。")
